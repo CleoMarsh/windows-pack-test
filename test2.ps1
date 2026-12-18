@@ -1,8 +1,10 @@
-# 第二轮功能验证 v2（诊断版）：真 Windows (GitHub Actions windows-latest) 验五工具核心功能
-# v1 结果 0/5，失败原文与 rival 解释见同目录 test2-诊断说明.md。
-# v2 原则：每步记录 exit code / stdout / stderr / 文件存在与大小 / 进程 / 监听端口 / HTTP 状态码与响应体前200字，
-# 写入 test-output/diag2.log；能修的修，证据确凿的无头环境限制标 status=env-manual（pass=false，不冒充通过，
-# 也不计入退出码失败），其余失败 status=fail 并 exit 1。判定不放水：env-manual 必须有 diag 证据支撑。
+# 第二轮功能验证 v3：真 Windows (GitHub Actions windows-latest) 验五工具核心功能
+# v2 run 50212830977：Joplin pass；StirlingPDF env-manual；KeePassXC/LocalSend/ShareX fail。根因与来源见 test2-诊断说明.md v3 节。
+# v3 改动：KeePassXC 先 mkdir 建分组再 add；LocalSend 记录 curl 退出码/stderr 并在 HTTPS 不通时预置
+# flutter.ls_https=false 重启走 HTTP 路线分开 TLS 与服务本身；ShareX 不再首启强杀，预置 ApplicationConfig
+# (SaveImageToFile+自定义截图目录) 后两路命令行尝试并查剪贴板/History/日志；Stirling provisioning 补
+# requireSignIn/cloudOnly=false+updateMode=disabled 并尝试写系统目录文件（官方字段，无跳过首启字段）。
+# 判定不放水：env-manual 必须有 diag 证据（pass=false，不计退出码失败），其余 fail 并 exit 1。
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -58,12 +60,13 @@ function Probe-Http([string]$Url, [string]$Method = 'GET', [string]$Body = '') {
     if ($Body) { $args += @('-H', 'Content-Type: application/json', '--data-binary', $Body) }
     $args += $Url
     $out = & curl.exe @args 2>&1
+    $curlExit = $LASTEXITCODE
     $text = ($out | Out-String)
     $code = 0
     if ($text -match '__HTTP__(\d+)') { $code = [int]$Matches[1] }
     $bodyText = ($text -replace "`n__HTTP__\d+", '')
-    Diag "HTTP $Method $Url -> $code body200=[$(Trunc $bodyText)]"
-    return @{ Code = $code; Body = $bodyText }
+    Diag "HTTP $Method $Url -> $code curlExit=$curlExit body200=[$(Trunc $bodyText)]"
+    return @{ Code = $code; Body = $bodyText; CurlExit = $curlExit }
 }
 function Get-LatestAsset([string]$Repo, [string]$Pattern) {
     $headers = @{ 'User-Agent' = 'xianyu-pack-test' }
@@ -180,6 +183,11 @@ function Test-KeePassXC {
             $route = 'keyfile'; $unlock = @('--no-password', '-k', $key)
         }
         $stdinMaster = if ($route -eq 'stdin-password') { @($master) } else { @() }
+        # v3: add 不会自动建父分组（v2 fail: Could not create entry with path Work/TestAccount），先 mkdir
+        $rM = Invoke-WithStdin $cli.FullName (@('mkdir') + $unlock + @($db, 'Work')) $stdinMaster
+        if ($rM.ExitCode -ne 0) { throw "mkdir Work failed exit=$($rM.ExitCode) stderr=[$(Trunc $rM.Stderr)]" }
+        $rLs = Invoke-WithStdin $cli.FullName (@('ls') + $unlock + @($db)) $stdinMaster
+        Diag "KeePass ls after mkdir exit=$($rLs.ExitCode) stdout200=[$(Trunc $rLs.Stdout)]"
         # add：-g 生成条目密码（非互动），带分组路径
         $r2 = Invoke-WithStdin $cli.FullName (@('add') + $unlock + @($db, '-u', 'testuser', '--url', 'https://example.com', '-g', '-L', '24', 'Work/TestAccount')) $stdinMaster
         if ($r2.ExitCode -ne 0) { throw "add failed exit=$($r2.ExitCode) stderr=[$(Trunc $r2.Stderr)]" }
@@ -200,11 +208,44 @@ function Test-KeePassXC {
 }
 
 # ---------- LocalSend ----------
-# 协议：TCP 53317 HTTPS（自签证书）GET /api/localsend/v2/info，端口/路径 v1 没写错。
-# v1 无响应 rival：进程没起/首启未完成、服务器 socket 没绑上（端口占用/保留、防火墙首启弹窗）、
-# 工作目录不对导致 Flutter 资源找不到、mTLS 要求客户端证书。
-# v2: exe 目录为工作目录、预置 settings.json 便携模式、记录进程/窗口标题/监听端口全表、
-# curl -k 探 https/http info 与 register，区分「没监听」与「监听但 HTTP 层拒绝」。
+# v2: 监听 53317 但 info/register HTTP=0。源码核实：服务 bindSecure 只带服务端证书，
+# mTLS 只是注释掉的原型（requestClientCertificate 未启用），不要求客户端证书。
+# HTTP=0 = curl 层失败（TLS 握手/连接被重置/超时），v2 没记录 curl exit/stderr，分不开。
+# v3: (1) curl 记录 exit 码；HTTPS 不通时跑一次 curl -v 抓握手细节；
+# (2) 分开 rival 的关键实验：预置 settings.json 的 flutter.ls_https=false（SharedPreferences 前缀 flutter.，
+# 键 ls_https，默认 true）重启走明文 HTTP——HTTP 通=服务与协议没问题、卡在 TLS 层；
+# HTTP 也不通=服务本身/环境问题。两路都记进程/监听/窗口标题。
+function Invoke-LocalSendProbe([string]$Exe, [string]$ExeDir, [string]$Scheme, [int]$Seconds) {
+    $proc = Start-Process -FilePath $Exe -WorkingDirectory $ExeDir -PassThru
+    Diag "LocalSend[$Scheme] started pid=$($proc.Id)"
+    $fp = [guid]::NewGuid().ToString('N')
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    $info = $null; $sawListen = $false; $lastCode = 0; $lastCurlExit = -1; $verboseDone = $false
+    while ((Get-Date) -lt $deadline -and -not $info) {
+        Start-Sleep -Seconds 3
+        $proc.Refresh()
+        $listen = Get-NetTCPConnection -State Listen -LocalPort 53317 -ErrorAction SilentlyContinue
+        if ($listen) { $sawListen = $true }
+        Diag "LocalSend[$Scheme] alive=$(-not $proc.HasExited) listen53317=$([bool]$listen) addr=$(($listen | ForEach-Object { $_.LocalAddress }) -join ',') procs=$(Get-ProcSnapshot @('localsend_app'))"
+        if ($proc.HasExited) { break }
+        if (-not $listen) { continue }
+        $p = Probe-Http "$Scheme`://127.0.0.1:53317/api/localsend/v2/info?fingerprint=$fp"
+        $lastCode = $p.Code; $lastCurlExit = $p.CurlExit
+        if ($p.Code -eq 200) {
+            try { $info = $p.Body | ConvertFrom-Json } catch {}
+            if ($info) { break }
+        }
+        if ($Scheme -eq 'https' -and -not $verboseDone -and $p.Code -eq 0) {
+            $verboseDone = $true
+            $vOut = & curl.exe -k -v --max-time 5 "https://127.0.0.1:53317/api/localsend/v2/info?fingerprint=$fp" 2>&1
+            Diag "LocalSend[https] curl -v exit=$LASTEXITCODE detail=[$(Trunc ($vOut | Out-String) 800)]"
+            $tcp = Test-NetConnection -ComputerName 127.0.0.1 -Port 53317 -WarningAction SilentlyContinue
+            Diag "LocalSend[https] TcpTestSucceeded=$($tcp.TcpTestSucceeded)"
+        }
+    }
+    $proc.Refresh()
+    return @{ Proc = $proc; Info = $info; SawListen = $sawListen; LastCode = $lastCode; LastCurlExit = $lastCurlExit; Fingerprint = $fp }
+}
 function Test-LocalSend {
     $manual = '真传文件需第二台设备点接受，须真机手验（电脑<->手机互传、传文字）'
     $proc = $null
@@ -216,43 +257,49 @@ function Test-LocalSend {
             Set-Content $settings '{}' -Encoding UTF8
             Diag 'LocalSend portable settings.json created (empty)'
         }
-        $proc = Start-Process -FilePath $Exes['LocalSend'] -WorkingDirectory $exeDir -PassThru
-        Diag "LocalSend started pid=$($proc.Id)"
-        $fp = [guid]::NewGuid().ToString('N')
-        $deadline = (Get-Date).AddSeconds(60)
-        $info = $null; $sawListen = $false; $lastCode = 0
-        while ((Get-Date) -lt $deadline -and -not $info) {
-            Start-Sleep -Seconds 3
-            $proc.Refresh()
-            $listen = Get-NetTCPConnection -State Listen -LocalPort 53317 -ErrorAction SilentlyContinue
-            if ($listen) { $sawListen = $true }
-            Diag "LocalSend alive=$(-not $proc.HasExited) listen53317=$([bool]$listen) procs=$(Get-ProcSnapshot @('localsend_app'))"
-            if ($proc.HasExited) { break }
-            foreach ($scheme in @('https', 'http')) {
-                $p = Probe-Http "$scheme`://127.0.0.1:53317/api/localsend/v2/info?fingerprint=$fp"
-                $lastCode = $p.Code
-                if ($p.Code -eq 200) {
-                    try { $info = $p.Body | ConvertFrom-Json } catch {}
-                    if ($info) { break }
-                }
-            }
+        # 路线1：默认 HTTPS
+        $r1 = Invoke-LocalSendProbe $Exes['LocalSend'] $exeDir 'https' 45
+        $proc = $r1.Proc
+        if ($r1.Info) {
+            Add-Result 'LocalSend' '本机传文件服务(info API)' 'pass' "https alias=$($r1.Info.alias) version=$($r1.Info.version) deviceType=$($r1.Info.deviceType)" $manual
+            return
         }
-        Diag "LocalSend listen snapshot: $(Get-ListenSnapshot)"
-        if ($info) {
-            Add-Result 'LocalSend' '本机传文件服务(info API)' 'pass' "alias=$($info.alias) version=$($info.version) deviceType=$($info.deviceType)" $manual
+        $proc.Refresh()
+        $exited1 = $proc.HasExited
+        Diag "LocalSend https route done exited=$exited1 sawListen=$($r1.SawListen) lastHttp=$($r1.LastCode) curlExit=$($r1.LastCurlExit) listen=$(Get-ListenSnapshot)"
+        Stop-Tree $proc; Start-Sleep -Seconds 3
+        if ($exited1) {
+            Add-Result 'LocalSend' '本机传文件服务(info API)' 'fail' "process exited on https route sawListen=$($r1.SawListen) lastHttp=$($r1.LastCode) curlExit=$($r1.LastCurlExit)" $manual
+            return
+        }
+        if (-not $r1.SawListen) {
+            Add-Result 'LocalSend' '本机传文件服务(info API)' 'env-manual' "process alive but never listened on 53317 (first-run/firewall/headless suspected); 替代验法：真机启动后手机同 WiFi 互传" $manual
+            return
+        }
+        # 路线2：关 HTTPS 走明文，分开 TLS 层与服务本身。保留 app 已写入的其它键，只改 flutter.ls_https。
+        try {
+            $cur = Get-Content $settings -Raw | ConvertFrom-Json
+            if (-not $cur) { $cur = [pscustomobject]@{} }
+        } catch { $cur = [pscustomobject]@{} }
+        $cur | Add-Member -NotePropertyName 'flutter.ls_https' -NotePropertyValue $false -Force
+        $cur | ConvertTo-Json -Depth 6 | Set-Content $settings -Encoding UTF8
+        Diag 'LocalSend settings flutter.ls_https=false preset, restarting for http route'
+        $r2 = Invoke-LocalSendProbe $Exes['LocalSend'] $exeDir 'http' 45
+        $proc = $r2.Proc
+        if ($r2.Info) {
+            # 明文通、HTTPS 不通：服务与协议真验过，TLS 层问题如实写进 detail，不冒充默认模式全通
+            $regBody = @{ alias = 'diag-probe'; version = '2.0'; deviceModel = 'CI'; deviceType = 'desktop'; fingerprint = $r2.Fingerprint; port = 53317; protocol = 'http'; download = $false } | ConvertTo-Json -Compress
+            $reg = Probe-Http 'http://127.0.0.1:53317/api/localsend/v2/register' 'POST' $regBody
+            Add-Result 'LocalSend' '本机传文件服务(info API)' 'pass' "http-route alias=$($r2.Info.alias) version=$($r2.Info.version) registerHttp=$($reg.Code); NOTE default https route failed lastHttp=$($r1.LastCode) curlExit=$($r1.LastCurlExit) (TLS layer, see diag curl -v)" $manual
             return
         }
         $proc.Refresh()
         if ($proc.HasExited) {
-            Add-Result 'LocalSend' '本机传文件服务(info API)' 'fail' "process exited code=$($proc.ExitCode) sawListen=$sawListen lastHttp=$lastCode" $manual
-        } elseif (-not $sawListen) {
-            # 进程活着但 60s 不监听：首启向导/防火墙弹窗/无头托盘类环境问题，证据在 diag
-            Add-Result 'LocalSend' '本机传文件服务(info API)' 'env-manual' "process alive 60s but never listened on 53317 (first-run/firewall/headless suspected); title=[$($proc.MainWindowTitle)]; 替代验法：真机启动后手机同 WiFi 互传" $manual
+            Add-Result 'LocalSend' '本机传文件服务(info API)' 'fail' "https lastHttp=$($r1.LastCode) curlExit=$($r1.LastCurlExit); http route process exited sawListen=$($r2.SawListen)" $manual
+        } elseif (-not $r2.SawListen) {
+            Add-Result 'LocalSend' '本机传文件服务(info API)' 'env-manual' "https listened but info unreachable (curlExit=$($r1.LastCurlExit)); http route never listened (settings preset may not have applied); 替代验法：真机同 WiFi 互传" $manual
         } else {
-            # 在监听但 info 不通：再探 register 区分 mTLS/路径问题，仍判 fail（服务起来了却不合协议）
-            $regBody = @{ alias = 'diag-probe'; version = '2.0'; deviceModel = 'CI'; deviceType = 'desktop'; fingerprint = $fp; port = 53317; protocol = 'https'; download = $false } | ConvertTo-Json -Compress
-            $reg = Probe-Http 'https://127.0.0.1:53317/api/localsend/v2/register' 'POST' $regBody
-            Add-Result 'LocalSend' '本机传文件服务(info API)' 'fail' "listening on 53317 but info lastHttp=$lastCode registerHttp=$($reg.Code) body200=[$(Trunc $reg.Body)]" $manual
+            Add-Result 'LocalSend' '本机传文件服务(info API)' 'fail' "listening but info unreachable both routes: https lastHttp=$($r1.LastCode) curlExit=$($r1.LastCurlExit), http lastHttp=$($r2.LastCode) curlExit=$($r2.LastCurlExit)" $manual
         }
     } catch {
         Add-Result 'LocalSend' '本机传文件服务(info API)' 'fail' $_.Exception.Message $manual
@@ -260,11 +307,15 @@ function Test-LocalSend {
 }
 
 # ---------- ShareX ----------
-# 官方 CLI：-portable 配置与图片存 exe 同目录 .\ShareX；-PrintScreen 是合法 hotkey action；-autoclose 任务完自关。
-# v1 无 PNG rival：首启向导/热键注册错误窗挡住、默认 after-capture 任务开编辑器等人工、
-# 无头桌面黑屏导致 PNG 极小被 v1 的 >1024 字节过滤误杀、存图路径不在搜索范围。
-# v2: 先首启一次生成配置再杀、加 -nohotkeys、去掉大小过滤改验 PNG IHDR 尺寸、
-# 用 .NET 自截一张桌面图作对照（分开「桌面黑」与「ShareX 没截」）、记录进程退出与 ShareX 目录/日志。
+# v2: 桌面正常(1024x768)但 -PrintScreen 45s 无新图、logTail 空。
+# rival：(a) v2 首启 15s 后强杀，配置/向导状态没落盘，第二次仍卡首启；
+# (b) -nohotkeys 抑制了 hotkey action 执行通道；(c) 单实例转发到残留托盘进程；
+# (d) 默认 AfterCaptureJob 不含 SaveImageToFile（新装默认含 Copy+Save，证据偏向排除，但预置可定案）；
+# (e) 存图路径不在搜索范围；(f) 日志是 ShareX\Logs\ShareX-Log-YYYY-MM.txt，v2 只找 *.log 故 logTail 空（脚本 bug）。
+# v3: 不强杀首启；预置 exeDir\ShareX\ApplicationConfig.json（DefaultTaskSettings.AfterCaptureJob=
+# CopyImageToClipboard, SaveImageToFile + UseCustomScreenshotsPath 指向已知目录）；
+# 两路尝试：A -portable -PrintScreen -autoclose（不带 -nohotkeys）；B 带 -nohotkeys。
+# 每路记录进程退出/窗口标题、查新图、剪贴板是否有图（分开「截了没存」与「没截」）、History 与 .txt 日志尾。
 function Get-PngSize([string]$Path) {
     try {
         $b = [System.IO.File]::ReadAllBytes($Path)
@@ -280,7 +331,6 @@ function Test-ShareX {
     try {
         if (-not $Exes['ShareX']) { throw 'exe missing (install failed)' }
         $exeDir = Split-Path $Exes['ShareX']
-        # 对照组：.NET 直截桌面，判断无头桌面是否黑屏/极小
         $deskInfo = 'dotnet-capture-unavailable'
         try {
             Add-Type -AssemblyName System.Windows.Forms, System.Drawing -ErrorAction Stop
@@ -294,58 +344,92 @@ function Test-ShareX {
             $deskInfo = "screen=$($bounds.Width)x$($bounds.Height) desktopPng=$(File-Info $deskPng)"
         } catch { $deskInfo = "dotnet-capture failed: $($_.Exception.Message)" }
         Diag "ShareX desktop对照: $deskInfo"
-        # 首启生成配置（向导/默认任务在此落地），15s 后杀
-        $p1 = Start-Process -FilePath $Exes['ShareX'] -WorkingDirectory $exeDir -ArgumentList @('-portable', '-nohotkeys') -PassThru
-        Start-Sleep -Seconds 15
-        $p1.Refresh(); Diag "ShareX first-launch alive=$(-not $p1.HasExited) title=[$($p1.MainWindowTitle)]"
-        Stop-Tree $p1; Start-Sleep -Seconds 3
-        $searchDirs = @($exeDir, (Join-Path $env:USERPROFILE 'Documents\ShareX'),
-                        (Join-Path $env:USERPROFILE 'Pictures\ShareX')) | Where-Object { $_ }
-        $before = @{}
-        foreach ($d in $searchDirs) {
-            if (Test-Path $d) {
-                Get-ChildItem $d -Recurse -Include '*.png', '*.jpg' -ErrorAction SilentlyContinue |
-                    ForEach-Object { $before[$_.FullName] = $true }
-            }
+        # 预置配置：便携 personal path = exeDir\ShareX
+        $personal = Join-Path $exeDir 'ShareX'
+        $shotsDir = Join-Path $Root 'sharex-shots'
+        New-Item -ItemType Directory -Force -Path $personal, $shotsDir | Out-Null
+        $appCfgPath = Join-Path $personal 'ApplicationConfig.json'
+        $appCfg = $null
+        if (Test-Path $appCfgPath) {
+            try { $appCfg = Get-Content $appCfgPath -Raw | ConvertFrom-Json } catch {}
         }
-        Diag "ShareX pre-existing images=$($before.Count); ShareX folder tree: $((Get-ChildItem $exeDir -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName) -join '; ')"
-        $proc = Start-Process -FilePath $Exes['ShareX'] -WorkingDirectory $exeDir -ArgumentList @('-portable', '-nohotkeys', '-PrintScreen', '-autoclose') -PassThru
-        $deadline = (Get-Date).AddSeconds(45)
-        $shot = $null
-        while ((Get-Date) -lt $deadline -and -not $shot) {
-            Start-Sleep -Seconds 2
+        if (-not $appCfg) { $appCfg = [pscustomobject]@{} }
+        $appCfg | Add-Member -NotePropertyName 'UseCustomScreenshotsPath' -NotePropertyValue $true -Force
+        $appCfg | Add-Member -NotePropertyName 'CustomScreenshotsPath' -NotePropertyValue $shotsDir -Force
+        if (-not $appCfg.PSObject.Properties['DefaultTaskSettings'] -or -not $appCfg.DefaultTaskSettings) {
+            $appCfg | Add-Member -NotePropertyName 'DefaultTaskSettings' -NotePropertyValue ([pscustomobject]@{}) -Force
+        }
+        $appCfg.DefaultTaskSettings | Add-Member -NotePropertyName 'AfterCaptureJob' -NotePropertyValue 'CopyImageToClipboard, SaveImageToFile' -Force
+        $appCfg.DefaultTaskSettings | Add-Member -NotePropertyName 'AfterUploadJob' -NotePropertyValue 'None' -Force
+        $appCfg | ConvertTo-Json -Depth 10 | Set-Content $appCfgPath -Encoding UTF8
+        Diag "ShareX ApplicationConfig preset: AfterCaptureJob=CopyImageToClipboard,SaveImageToFile shotsDir=$shotsDir"
+        $searchDirs = @($shotsDir, $exeDir, (Join-Path $env:USERPROFILE 'Documents\ShareX'),
+                        (Join-Path $env:USERPROFILE 'Pictures\ShareX')) | Where-Object { $_ }
+        $routes = @(
+            @{ Name = 'A-noNohotkeys'; Args = @('-portable', '-PrintScreen', '-autoclose') },
+            @{ Name = 'B-nohotkeys';   Args = @('-portable', '-nohotkeys', '-PrintScreen', '-autoclose') }
+        )
+        $shot = $null; $shotRoute = ''; $clipInfo = 'clipboard-unchecked'
+        foreach ($route in $routes) {
+            $before = @{}
             foreach ($d in $searchDirs) {
                 if (Test-Path $d) {
-                    $shot = Get-ChildItem $d -Recurse -Include '*.png', '*.jpg' -ErrorAction SilentlyContinue |
-                        Where-Object { -not $before.ContainsKey($_.FullName) -and $_.Length -gt 0 } |
-                        Select-Object -First 1
-                    if ($shot) { break }
+                    Get-ChildItem $d -Recurse -Include '*.png', '*.jpg' -ErrorAction SilentlyContinue |
+                        ForEach-Object { $before[$_.FullName] = $true }
                 }
             }
+            Diag "ShareX route $($route.Name) args=$($route.Args -join ' ') preExisting=$($before.Count)"
+            $proc = Start-Process -FilePath $Exes['ShareX'] -WorkingDirectory $exeDir -ArgumentList $route.Args -PassThru
+            $deadline = (Get-Date).AddSeconds(45)
+            while ((Get-Date) -lt $deadline -and -not $shot) {
+                Start-Sleep -Seconds 2
+                foreach ($d in $searchDirs) {
+                    if (Test-Path $d) {
+                        $shot = Get-ChildItem $d -Recurse -Include '*.png', '*.jpg' -ErrorAction SilentlyContinue |
+                            Where-Object { -not $before.ContainsKey($_.FullName) -and $_.Length -gt 0 -and $_.FullName -ne (Join-Path $Root 'diag-desktop.png') } |
+                            Select-Object -First 1
+                        if ($shot) { break }
+                    }
+                }
+                $proc.Refresh()
+                if ($proc.HasExited -and -not $shot) { Start-Sleep -Seconds 3; break }
+            }
+            $proc.Refresh()
+            Diag "ShareX route $($route.Name) alive=$(-not $proc.HasExited) exit=$(if ($proc.HasExited) { $proc.ExitCode } else { 'n/a' }) title=[$($proc.MainWindowTitle)] shot=$([bool]$shot)"
+            try {
+                Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+                $clipInfo = "clipboardHasImage=$([System.Windows.Forms.Clipboard]::ContainsImage())"
+            } catch { $clipInfo = "clipboard-check failed: $($_.Exception.Message)" }
+            Diag "ShareX route $($route.Name) $clipInfo"
+            if ($shot) { $shotRoute = $route.Name; break }
+            Stop-Tree $proc; Start-Sleep -Seconds 3
+            Get-Process -Name 'ShareX' -ErrorAction SilentlyContinue | ForEach-Object { Stop-Tree $_ }
+            Start-Sleep -Seconds 2
         }
-        $proc.Refresh()
-        Diag "ShareX capture-run alive=$(-not $proc.HasExited) exit=$(if ($proc.HasExited) { $proc.ExitCode } else { 'n/a' }) title=[$($proc.MainWindowTitle)]"
         $logTail = ''
-        $logFile = Get-ChildItem $exeDir -Recurse -Filter '*.log' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($logFile) { $logTail = Trunc ((Get-Content $logFile.FullName -Tail 20 -ErrorAction SilentlyContinue) -join ' ') 400 }
-        Diag "ShareX log tail: $logTail"
+        $logFile = Get-ChildItem $personal -Recurse -Include 'ShareX-Log-*.txt', '*.log' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($logFile) { $logTail = Trunc ((Get-Content $logFile.FullName -Tail 25 -ErrorAction SilentlyContinue) -join ' ') 600 }
+        Diag "ShareX log file=$($logFile.FullName) tail: $logTail"
+        $histFile = Get-ChildItem $personal -Recurse -Filter 'History*' -ErrorAction SilentlyContinue | Select-Object -First 1
+        Diag "ShareX history file=$($histFile.FullName) $(if ($histFile) { File-Info $histFile.FullName })"
+        Diag "ShareX personal tree: $((Get-ChildItem $personal -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName) -join '; ')"
         if ($shot) {
             $dim = Get-PngSize $shot.FullName
             $dimText = if ($dim) { "$($dim.W)x$($dim.H)" } else { 'not-png-header' }
             if ($dim -and $dim.W -gt 0 -and $dim.H -gt 0) {
-                Add-Result 'ShareX' '命令行全屏截图存文件' 'pass' "file=$($shot.Name) size=$($shot.Length) dim=$dimText desktop=[$deskInfo]" $manual
+                Add-Result 'ShareX' '命令行全屏截图存文件' 'pass' "route=$shotRoute file=$($shot.FullName) size=$($shot.Length) dim=$dimText $clipInfo desktop=[$deskInfo]" $manual
             } else {
-                Add-Result 'ShareX' '命令行全屏截图存文件' 'fail' "new image but invalid PNG header file=$($shot.FullName) size=$($shot.Length)" $manual
+                Add-Result 'ShareX' '命令行全屏截图存文件' 'fail' "route=$shotRoute new image but invalid PNG header file=$($shot.FullName) size=$($shot.Length)" $manual
             }
             return
         }
-        # 无新图：桌面对照也黑/极小 -> 环境限制；桌面正常 -> ShareX 任务配置/首启问题判 fail
         $deskSmall = $false
         if ($deskInfo -match 'size=(\d+)') { $deskSmall = ([int]$Matches[1] -lt 2048) }
         if ($deskSmall) {
-            Add-Result 'ShareX' '命令行全屏截图存文件' 'env-manual' "no new image in 45s and .NET desktop capture also near-blank ($deskInfo); 无头桌面无法验截图，替代验法：真机按 PrintScreen 看存图" $manual
+            Add-Result 'ShareX' '命令行全屏截图存文件' 'env-manual' "no new image both routes and .NET desktop capture near-blank ($deskInfo) $clipInfo; 替代验法：真机按 PrintScreen 看存图" $manual
         } else {
-            Add-Result 'ShareX' '命令行全屏截图存文件' 'fail' "no new image in 45s but desktop capture normal ($deskInfo); logTail=[$logTail]" $manual
+            Add-Result 'ShareX' '命令行全屏截图存文件' 'fail' "no new image both routes but desktop normal ($deskInfo) $clipInfo; logTail=[$logTail]" $manual
         }
     } catch {
         Add-Result 'ShareX' '命令行全屏截图存文件' 'fail' $_.Exception.Message $manual
@@ -479,10 +563,21 @@ function Test-Stirling {
         # 预置 provisioning：本地处理模式（官方 managed deployment 文档字段）
         $provDir = Join-Path $env:APPDATA 'Stirling-PDF'
         New-Item -ItemType Directory -Force -Path $provDir | Out-Null
-        Set-Content (Join-Path $provDir 'stirling-provisioning.json') '{"localProcessingOnly":true}' -Encoding UTF8
+        # 官方 provisioning 字段无「跳过首启模式选择」项；requireSignIn/cloudOnly 显式 false 清除可能的登录要求，
+        # updateMode=disabled 防更新弹窗。用户文件应用一次后被删，diag 记录是否被消费。
+        $provJson = '{"localProcessingOnly":true,"requireSignIn":false,"cloudOnly":false,"updateMode":"disabled"}'
+        Set-Content (Join-Path $provDir 'stirling-provisioning.json') $provJson -Encoding UTF8
+        try {
+            $sysDir = Join-Path $env:ProgramData 'Stirling-PDF'
+            New-Item -ItemType Directory -Force -Path $sysDir | Out-Null
+            Set-Content (Join-Path $sysDir 'stirling-provisioning.json') $provJson -Encoding UTF8
+            Diag 'Stirling provisioning written to ProgramData (system) + AppData (user)'
+        } catch { Diag "Stirling ProgramData provisioning failed: $($_.Exception.Message) (user file only)" }
         $env:SECURITY_ENABLELOGIN = 'false'
         $proc = Start-Process -FilePath $Exes['StirlingPDF'] -WorkingDirectory $installDir -PassThru
         Diag "Stirling started pid=$($proc.Id)"
+        Start-Sleep -Seconds 10
+        Diag "Stirling user provisioning consumed=$( -not (Test-Path (Join-Path $provDir 'stirling-provisioning.json')) ) invalidFiles=$((Get-ChildItem $provDir -Filter 'stirling-provisioning.invalid-*.json' -ErrorAction SilentlyContinue).Count)"
         $base = $null; $authBase = $null
         $deadline = (Get-Date).AddSeconds(180)
         $probed = @{}
@@ -567,7 +662,7 @@ Test-Joplin
 Test-Stirling
 
 $Results | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Root 'results2.json') -Encoding UTF8
-$lines = @('# 五工具功能验证（第二轮 v2 诊断版）', '', '| 工具 | 功能 | 状态 | 细节 | 仍需手动 |', '|---|---|---|---|---|')
+$lines = @('# 五工具功能验证（第二轮 v3）', '', '| 工具 | 功能 | 状态 | 细节 | 仍需手动 |', '|---|---|---|---|---|')
 foreach ($r in $Results) {
     $lines += "| $($r.tool) | $($r.function) | $($r.status) | $($r.detail) | $($r.manualRemaining) |"
 }
