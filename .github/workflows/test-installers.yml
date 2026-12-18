@@ -1,0 +1,25 @@
+name: Test installers
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run installer tests
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./test.ps1
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-test-results
+          path: |
+            test-output/results.json
+            test-output/summary.md
+            test-output/screenshots/
+            test-output/stirling-msi.log
+          if-no-files-found: warn
