@@ -323,14 +323,45 @@ function Test-LocalSend {
 # UseCustomScreenshotsPath/CustomScreenshotsPath 为 ApplicationConfig Paths 字段。
 # 两路尝试：A -portable -PrintScreen -autoclose（不带 -nohotkeys）；B 带 -nohotkeys。
 # 每路记录进程退出/窗口标题、查新图、剪贴板是否有图（分开「截了没存」与「没截」）、History 与 .txt 日志尾。
-function Get-PngSize([string]$Path) {
+function Get-ImageInfo([string]$Path) {
+    # v5: 用 FileShare.ReadWrite 打开（ShareX 可能仍占着文件，ReadAllBytes 会因共享冲突抛例外，
+    # v4 把例外吞成 null 误判 invalid header）；按魔数识别 PNG/JPEG/BMP，记录前16字节 hex。
     try {
-        $b = [System.IO.File]::ReadAllBytes($Path)
-        if ($b.Length -lt 24 -or $b[0] -ne 0x89 -or $b[1] -ne 0x50) { return $null }
-        $w = ($b[16] -shl 24) -bor ($b[17] -shl 16) -bor ($b[18] -shl 8) -bor $b[19]
-        $h = ($b[20] -shl 24) -bor ($b[21] -shl 16) -bor ($b[22] -shl 8) -bor $b[23]
-        return @{ W = $w; H = $h }
-    } catch { return $null }
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $buf = New-Object byte[] 32
+            $n = $fs.Read($buf, 0, 32)
+        } finally { $fs.Dispose() }
+        $hex = ($buf[0..([Math]::Min(15, $n - 1))] | ForEach-Object { $_.ToString('x2') }) -join ' '
+        if ($n -ge 24 -and $buf[0] -eq 0x89 -and $buf[1] -eq 0x50 -and $buf[2] -eq 0x4E -and $buf[3] -eq 0x47) {
+            $w = ($buf[16] -shl 24) -bor ($buf[17] -shl 16) -bor ($buf[18] -shl 8) -bor $buf[19]
+            $h = ($buf[20] -shl 24) -bor ($buf[21] -shl 16) -bor ($buf[22] -shl 8) -bor $buf[23]
+            return @{ Format = 'PNG'; W = $w; H = $h; Hex = $hex }
+        }
+        if ($n -ge 3 -and $buf[0] -eq 0xFF -and $buf[1] -eq 0xD8 -and $buf[2] -eq 0xFF) {
+            return @{ Format = 'JPEG'; W = 0; H = 0; Hex = $hex }
+        }
+        if ($n -ge 26 -and $buf[0] -eq 0x42 -and $buf[1] -eq 0x4D) {
+            $w = [System.BitConverter]::ToInt32($buf, 18)
+            $h = [Math]::Abs([System.BitConverter]::ToInt32($buf, 22))
+            return @{ Format = 'BMP'; W = $w; H = $h; Hex = $hex }
+        }
+        return @{ Format = 'unknown'; W = 0; H = 0; Hex = $hex }
+    } catch {
+        return @{ Format = 'read-error'; W = 0; H = 0; Hex = ''; Error = $_.Exception.Message }
+    }
+}
+function Wait-FileStable([string]$Path, [int]$TimeoutSec = 30) {
+    # v5: 等文件大小连续两次（间隔1s）相同且 >0，避免写一半就验
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $prev = -1
+    while ((Get-Date) -lt $deadline) {
+        $len = (Get-Item $Path -ErrorAction SilentlyContinue).Length
+        if ($len -gt 0 -and $len -eq $prev) { return $len }
+        $prev = $len
+        Start-Sleep -Seconds 1
+    }
+    return (Get-Item $Path -ErrorAction SilentlyContinue).Length
 }
 function Test-ShareX {
     $manual = '区域截图框选、标注打码、OCR 识字需真机手验'
@@ -426,12 +457,14 @@ function Test-ShareX {
         Diag "ShareX history file=$($histFile.FullName) $(if ($histFile) { File-Info $histFile.FullName })"
         Diag "ShareX personal tree: $((Get-ChildItem $personal -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName) -join '; ')"
         if ($shot) {
-            $dim = Get-PngSize $shot.FullName
-            $dimText = if ($dim) { "$($dim.W)x$($dim.H)" } else { 'not-png-header' }
-            if ($dim -and $dim.W -gt 0 -and $dim.H -gt 0) {
-                Add-Result 'ShareX' '命令行全屏截图存文件' 'pass' "route=$shotRoute file=$($shot.FullName) size=$($shot.Length) dim=$dimText $clipInfo desktop=[$deskInfo]" $manual
+            $stableSize = Wait-FileStable $shot.FullName 30
+            $info = Get-ImageInfo $shot.FullName
+            Diag "ShareX image check file=$($shot.FullName) stableSize=$stableSize format=$($info.Format) dim=$($info.W)x$($info.H) head16=[$($info.Hex)] err=[$($info.Error)]"
+            $dimOk = ($info.Format -eq 'JPEG') -or ($info.W -gt 0 -and $info.H -gt 0)
+            if ($info.Format -in @('PNG', 'JPEG', 'BMP') -and $stableSize -gt 0 -and $dimOk) {
+                Add-Result 'ShareX' '命令行全屏截图存文件' 'pass' "route=$shotRoute file=$($shot.FullName) size=$stableSize format=$($info.Format) dim=$($info.W)x$($info.H) $clipInfo desktop=[$deskInfo]" $manual
             } else {
-                Add-Result 'ShareX' '命令行全屏截图存文件' 'fail' "route=$shotRoute new image but invalid PNG header file=$($shot.FullName) size=$($shot.Length)" $manual
+                Add-Result 'ShareX' '命令行全屏截图存文件' 'fail' "route=$shotRoute new image but format=$($info.Format) file=$($shot.FullName) size=$stableSize head16=[$($info.Hex)] err=[$($info.Error)]" $manual
             }
             return
         }
@@ -590,13 +623,50 @@ function Test-Stirling {
         Start-Sleep -Seconds 10
         Diag "Stirling user provisioning consumed=$( -not (Test-Path (Join-Path $provDir 'stirling-provisioning.json')) ) invalidFiles=$((Get-ChildItem $provDir -Filter 'stirling-provisioning.invalid-*.json' -ErrorAction SilentlyContinue).Count)"
         $base = $null; $authBase = $null
-        $deadline = (Get-Date).AddSeconds(180)
-        $probed = @{}
+        # v5 加固（v3 pass / v4 env-manual 间歇）：
+        # 1) 等待 180s->300s，轮询 5s->3s；
+        # 2) 探过非200的 URL 不再永久缓存：30s 后可重探（后端启动中回 404/503 会被 v4 永久跳过，是误杀候选）；
+        # 3) provisioning 消费状态每轮记录变化时刻（user+system 两处）；
+        # 4) java/监听集合变化时记时间线，另每 30s 心跳；
+        # 5) 90s 仍无 java 进程则重启桌面一次（首启建配置后二启可能跳过模式选择），detail 如實註明。
+        $deadline = (Get-Date).AddSeconds(300)
+        $probedAt = @{}
+        $startAt = Get-Date
+        $provState = ''
+        $listenState = ''
+        $lastHeartbeat = Get-Date
+        $relaunched = $false
         while ((Get-Date) -lt $deadline -and -not $base) {
-            Start-Sleep -Seconds 5
+            Start-Sleep -Seconds 3
             $proc.Refresh()
-            Diag "Stirling alive=$(-not $proc.HasExited) title=[$($proc.MainWindowTitle)] java=$(Get-ProcSnapshot @('java', 'javaw')) listen=$(Get-ListenSnapshot)"
+            $elapsed = [int]((Get-Date) - $startAt).TotalSeconds
+            $javaSnap = Get-ProcSnapshot @('java', 'javaw')
+            $listenSnap = Get-ListenSnapshot
+            $userProv = Test-Path (Join-Path $provDir 'stirling-provisioning.json')
+            $sysProv = Test-Path (Join-Path $env:ProgramData 'Stirling-PDF\stirling-provisioning.json')
+            $curProv = "userProvExists=$userProv sysProvExists=$sysProv"
+            if ($curProv -ne $provState) {
+                Diag "Stirling t=${elapsed}s provisioning $curProv invalidFiles=$((Get-ChildItem $provDir -Filter 'stirling-provisioning.invalid-*.json' -ErrorAction SilentlyContinue).Count)"
+                $provState = $curProv
+            }
+            if ($listenSnap -ne $listenState) {
+                Diag "Stirling t=${elapsed}s alive=$(-not $proc.HasExited) title=[$($proc.MainWindowTitle)] java=$javaSnap listen=$listenSnap"
+                $listenState = $listenSnap
+            } elseif (((Get-Date) - $lastHeartbeat).TotalSeconds -ge 30) {
+                Diag "Stirling t=${elapsed}s heartbeat alive=$(-not $proc.HasExited) title=[$($proc.MainWindowTitle)] java=$javaSnap"
+                $lastHeartbeat = Get-Date
+            }
             if ($proc.HasExited) { break }
+            if (-not $relaunched -and $elapsed -ge 90 -and $javaSnap -eq '(none)') {
+                Diag "Stirling t=${elapsed}s no java process, relaunching desktop once"
+                Stop-Tree $proc; Start-Sleep -Seconds 3
+                Get-Process -Name 'java', 'javaw' -ErrorAction SilentlyContinue | ForEach-Object { Stop-Tree $_ }
+                $proc = Start-Process -FilePath $Exes['StirlingPDF'] -WorkingDirectory $installDir -PassThru
+                $relaunched = $true
+                $probedAt = @{}
+                Diag "Stirling relaunched pid=$($proc.Id)"
+                continue
+            }
             $conns = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
                 Where-Object { $_.LocalAddress -in @('127.0.0.1', '::1', '0.0.0.0', '::') }
             foreach ($c in $conns) {
@@ -604,20 +674,20 @@ function Test-Stirling {
                 $candidate = "http://$hostPart`:$($c.LocalPort)"
                 foreach ($path in @('/api/v1/config/app-config', '/api/v1/info/status')) {
                     $url = "$candidate$path"
-                    if ($probed.ContainsKey($url)) { continue }
+                    if ($probedAt.ContainsKey($url) -and ((Get-Date) - $probedAt[$url]).TotalSeconds -lt 30) { continue }
                     $p = Probe-Http $url
-                    if ($p.Code -ne 0) { $probed[$url] = $true }
+                    $probedAt[$url] = Get-Date
                     if ($p.Code -eq 200 -and ($p.Body -match 'version|UP|appName|enableLogin')) { $base = $candidate; break }
                     if ($p.Code -in @(401, 403)) { $authBase = $candidate }
                 }
                 if ($base) { break }
             }
-            # 401 的端口每轮重试一次（后端可能随后放行健康端点）
             if (-not $base -and $authBase) {
                 $p = Probe-Http "$authBase/api/v1/config/app-config"
                 if ($p.Code -eq 200) { $base = $authBase }
             }
         }
+        Diag "Stirling probe done base=[$base] authBase=[$authBase] relaunched=$relaunched elapsed=$([int]((Get-Date) - $startAt).TotalSeconds)s provisioning $provState"
         # 日志尾
         foreach ($logRoot in @((Join-Path $env:APPDATA 'Stirling-PDF'), (Join-Path $env:LOCALAPPDATA 'Stirling-PDF'))) {
             if (Test-Path $logRoot) {
@@ -634,7 +704,7 @@ function Test-Stirling {
             } elseif ($authBase) {
                 Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' 'env-manual' "backend up at $authBase but health endpoint requires login (401/403, first-run setup wizard); 替代验法：真机完成首启设置后 GUI 合并两 PDF" $manual
             } else {
-                Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' 'env-manual' "desktop alive 180s, no backend HTTP response on any listening port, java=$(Get-ProcSnapshot @('java', 'javaw')), title=[$($proc.MainWindowTitle)] (first-run mode selection suspected); 替代验法：真机首启选本地模式后 GUI 合并" $manual
+                Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' 'env-manual' "desktop alive 300s (relaunched=$relaunched), no backend HTTP response on any listening port, java=$(Get-ProcSnapshot @('java', 'javaw')), title=[$($proc.MainWindowTitle)] (first-run mode selection suspected); 替代验法：真机首启选本地模式后 GUI 合并" $manual
             }
             return
         }
@@ -659,7 +729,7 @@ function Test-Stirling {
         }
         $head = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($merged)[0..3])
         if ($head -ne '%PDF') { throw 'merged output is not a PDF' }
-        Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' 'pass' "base=$base merged=$(File-Info $merged)" $manual
+        Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' 'pass' "base=$base relaunched=$relaunched merged=$(File-Info $merged)" $manual
     } catch {
         Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' 'fail' $_.Exception.Message $manual
     } finally { Stop-Tree $proc }
@@ -673,7 +743,7 @@ Test-Joplin
 Test-Stirling
 
 $Results | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Root 'results2.json') -Encoding UTF8
-$lines = @('# 五工具功能验证（第二轮 v3）', '', '| 工具 | 功能 | 状态 | 细节 | 仍需手动 |', '|---|---|---|---|---|')
+$lines = @('# 五工具功能验证（第二轮 v5）', '', '| 工具 | 功能 | 状态 | 细节 | 仍需手动 |', '|---|---|---|---|---|')
 foreach ($r in $Results) {
     $lines += "| $($r.tool) | $($r.function) | $($r.status) | $($r.detail) | $($r.manualRemaining) |"
 }
