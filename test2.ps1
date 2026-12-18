@@ -334,9 +334,13 @@ function Get-ImageInfo([string]$Path) {
         } finally { $fs.Dispose() }
         $hex = ($buf[0..([Math]::Min(15, $n - 1))] | ForEach-Object { $_.ToString('x2') }) -join ' '
         if ($n -ge 24 -and $buf[0] -eq 0x89 -and $buf[1] -eq 0x50 -and $buf[2] -eq 0x4E -and $buf[3] -eq 0x47) {
-            $w = ($buf[16] -shl 24) -bor ($buf[17] -shl 16) -bor ($buf[18] -shl 8) -bor $buf[19]
-            $h = ($buf[20] -shl 24) -bor ($buf[21] -shl 16) -bor ($buf[22] -shl 8) -bor $buf[23]
-            return @{ Format = 'PNG'; W = $w; H = $h; Hex = $hex }
+            # v6: IHDR 寬高在 16-23 字節、大端序。必須先 cast [int] 再移位——$buf 元素是 byte，
+            # PowerShell 移位保留 byte 型會溢出截斷（v5: 寬 1024 的字節 04 -shl 8 變 0，W/H 解析成 0，
+            # 真 PNG 被誤判 fail）。BitConverter 是小端序，同樣不能直接用。
+            $w = ([int]$buf[16] -shl 24) -bor ([int]$buf[17] -shl 16) -bor ([int]$buf[18] -shl 8) -bor [int]$buf[19]
+            $h = ([int]$buf[20] -shl 24) -bor ([int]$buf[21] -shl 16) -bor ([int]$buf[22] -shl 8) -bor [int]$buf[23]
+            $dimHex = ($buf[16..23] | ForEach-Object { $_.ToString('x2') }) -join ' '
+            return @{ Format = 'PNG'; W = $w; H = $h; Hex = $hex; DimHex = $dimHex }
         }
         if ($n -ge 3 -and $buf[0] -eq 0xFF -and $buf[1] -eq 0xD8 -and $buf[2] -eq 0xFF) {
             return @{ Format = 'JPEG'; W = 0; H = 0; Hex = $hex }
@@ -459,12 +463,12 @@ function Test-ShareX {
         if ($shot) {
             $stableSize = Wait-FileStable $shot.FullName 30
             $info = Get-ImageInfo $shot.FullName
-            Diag "ShareX image check file=$($shot.FullName) stableSize=$stableSize format=$($info.Format) dim=$($info.W)x$($info.H) head16=[$($info.Hex)] err=[$($info.Error)]"
+            Diag "ShareX image check file=$($shot.FullName) stableSize=$stableSize format=$($info.Format) dim=$($info.W)x$($info.H) dimBytes=[$($info.DimHex)] head16=[$($info.Hex)] err=[$($info.Error)]"
             $dimOk = ($info.Format -eq 'JPEG') -or ($info.W -gt 0 -and $info.H -gt 0)
             if ($info.Format -in @('PNG', 'JPEG', 'BMP') -and $stableSize -gt 0 -and $dimOk) {
                 Add-Result 'ShareX' '命令行全屏截图存文件' 'pass' "route=$shotRoute file=$($shot.FullName) size=$stableSize format=$($info.Format) dim=$($info.W)x$($info.H) $clipInfo desktop=[$deskInfo]" $manual
             } else {
-                Add-Result 'ShareX' '命令行全屏截图存文件' 'fail' "route=$shotRoute new image but format=$($info.Format) file=$($shot.FullName) size=$stableSize head16=[$($info.Hex)] err=[$($info.Error)]" $manual
+                Add-Result 'ShareX' '命令行全屏截图存文件' 'fail' "route=$shotRoute new image but format=$($info.Format) dim=$($info.W)x$($info.H) dimBytes=[$($info.DimHex)] file=$($shot.FullName) size=$stableSize head16=[$($info.Hex)] err=[$($info.Error)]" $manual
             }
             return
         }
@@ -490,21 +494,39 @@ function Test-Joplin {
     $proc = $null
     try {
         if (-not $Exes['Joplin']) { throw 'exe missing (install failed)' }
-        $proc = Start-Process -FilePath $Exes['Joplin'] -WorkingDirectory $Exes['JoplinDir'] -PassThru
-        Start-Sleep -Seconds 25
-        $proc.Refresh(); Diag "Joplin first-launch alive=$(-not $proc.HasExited) title=[$($proc.MainWindowTitle)]"
-        Stop-Tree $proc; Start-Sleep -Seconds 3
-        $candidates = @($Exes['JoplinDir'], (Join-Path $env:APPDATA 'joplin-desktop'),
-                        (Join-Path $env:USERPROFILE '.config\joplin-desktop'))
+        # v6 加固間歇：v5 首啟固定等 25s 就殺再找 settings.json，profile 生成慢/落盤晚就找不到
+        # （此前連過兩輪，屬時序間歇）。改為：啟動後輪詢候選路徑最長 90s，找到才停；
+        # 進程早退或 90s 仍無，記錄搜過的路徑與進程狀態後重啟一次再輪詢 90s。
+        $candidates = @($Exes['JoplinDir'], (Join-Path $Exes['JoplinDir'] 'JoplinProfile'),
+                        (Join-Path $env:APPDATA 'joplin-desktop'), (Join-Path $env:APPDATA 'Joplin'),
+                        (Join-Path $env:LOCALAPPDATA 'joplin-desktop'),
+                        (Join-Path $env:USERPROFILE '.config\joplin-desktop'),
+                        (Join-Path $env:USERPROFILE '.joplin')) | Where-Object { $_ }
         $settingsFile = $null
-        foreach ($c in $candidates) {
-            if ($c -and (Test-Path $c)) {
-                $settingsFile = Get-ChildItem $c -Recurse -Filter 'settings.json' -ErrorAction SilentlyContinue |
-                    Select-Object -First 1
-                if ($settingsFile) { break }
+        foreach ($attempt in 1..2) {
+            $proc = Start-Process -FilePath $Exes['Joplin'] -WorkingDirectory $Exes['JoplinDir'] -PassThru
+            $deadline = (Get-Date).AddSeconds(90)
+            while ((Get-Date) -lt $deadline -and -not $settingsFile) {
+                Start-Sleep -Seconds 5
+                foreach ($c in $candidates) {
+                    if (Test-Path $c) {
+                        $settingsFile = Get-ChildItem $c -Recurse -Filter 'settings.json' -ErrorAction SilentlyContinue |
+                            Select-Object -First 1
+                        if ($settingsFile) { break }
+                    }
+                }
+                $proc.Refresh()
+                if ($proc.HasExited -and -not $settingsFile) {
+                    Diag "Joplin attempt=$attempt proc exited early exit=$($proc.ExitCode), will relaunch if attempts remain"
+                    break
+                }
             }
+            $proc.Refresh()
+            Diag "Joplin attempt=$attempt alive=$(-not $proc.HasExited) title=[$($proc.MainWindowTitle)] settingsFound=$([bool]$settingsFile) searched=[$($candidates -join '; ')] procs=$(Get-ProcSnapshot @('JoplinPortable', 'Joplin'))"
+            Stop-Tree $proc; Start-Sleep -Seconds 3
+            if ($settingsFile) { break }
         }
-        if (-not $settingsFile) { throw 'settings.json not found after first launch; profile location unknown' }
+        if (-not $settingsFile) { throw "settings.json not found after 2 launches (90s poll each); searched=[$($candidates -join '; ')]; procs=$(Get-ProcSnapshot @('JoplinPortable', 'Joplin'))" }
         Diag "Joplin settings=$($settingsFile.FullName)"
         $settings = Get-Content $settingsFile.FullName -Raw | ConvertFrom-Json
         $token = [guid]::NewGuid().ToString('N')
