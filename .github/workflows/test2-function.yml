@@ -22,4 +22,5 @@ jobs:
             test-output/summary2.md
             test-output/merged.pdf
             test-output/stirling-msi2.log
+            test-output/diag2.log
           if-no-files-found: warn
