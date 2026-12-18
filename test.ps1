@@ -53,7 +53,7 @@ function Test-Launch([string]$Name, [string]$Exe, [string[]]$Args = @()) {
 }
 
 $Tools = @(
-    @{ Name = 'LocalSend';  Repo = 'localsend/localsend';       Pattern = 'LocalSend-*-windows-x86-64.zip'; Kind = 'zip'; ExeName = 'LocalSend.exe' }
+    @{ Name = 'LocalSend';  Repo = 'localsend/localsend';       Pattern = 'LocalSend-*-windows-x86-64.zip'; Kind = 'zip'; ExeName = 'localsend_app.exe' }
     @{ Name = 'ShareX';     Repo = 'ShareX/ShareX';             Pattern = 'ShareX-*-portable-x64.zip';      Kind = 'zip'; ExeName = 'ShareX.exe' }
     @{ Name = 'Joplin';     Repo = 'laurent22/joplin';          Pattern = 'JoplinPortable.exe';             Kind = 'exe'; ExeName = 'JoplinPortable.exe' }
     @{ Name = 'KeePassXC';  Repo = 'keepassxreboot/keepassxc';  Pattern = 'KeePassXC-*-x64.zip';            Kind = 'zip'; ExeName = 'KeePassXC.exe' }
