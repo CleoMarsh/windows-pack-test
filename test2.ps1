@@ -314,6 +314,13 @@ function Test-LocalSend {
 # (e) 存图路径不在搜索范围；(f) 日志是 ShareX\Logs\ShareX-Log-YYYY-MM.txt，v2 只找 *.log 故 logTail 空（脚本 bug）。
 # v3: 不强杀首启；预置 exeDir\ShareX\ApplicationConfig.json（DefaultTaskSettings.AfterCaptureJob=
 # CopyImageToClipboard, SaveImageToFile + UseCustomScreenshotsPath 指向已知目录）；
+# v4 根因定案（ShareX 22.x 源码 Program.cs StartApplicationAsync）：ShowStartScreen 默认 true，
+# 启动屏 await ShowAsync() 在 ApplicationCommandLine.ExecuteInitialAsync() 之前，-PrintScreen
+# 命令行要等用户关掉欢迎屏才执行，无头环境永远等不到。ApplicationConfig.cs:41 字段
+# ShowStartScreen；关屏时同时置 ShowIconPackPrompt=false。v4 预置两者 false（另关
+# AutoCheckUpdate 防更新弹窗干扰），其余配置字段经源码核对无误：AfterCaptureJob 为
+# [Flags] 枚举（CopyImageToClipboard=1<<6, SaveImageToFile=1<<9，TaskSettings 默认即此组合），
+# UseCustomScreenshotsPath/CustomScreenshotsPath 为 ApplicationConfig Paths 字段。
 # 两路尝试：A -portable -PrintScreen -autoclose（不带 -nohotkeys）；B 带 -nohotkeys。
 # 每路记录进程退出/窗口标题、查新图、剪贴板是否有图（分开「截了没存」与「没截」）、History 与 .txt 日志尾。
 function Get-PngSize([string]$Path) {
@@ -354,6 +361,10 @@ function Test-ShareX {
             try { $appCfg = Get-Content $appCfgPath -Raw | ConvertFrom-Json } catch {}
         }
         if (-not $appCfg) { $appCfg = [pscustomobject]@{} }
+        # v4: 关首启欢迎屏（否则 -PrintScreen 命令行被 await 挡住，见上方注释）+ 图标包提示 + 自动更新检查
+        $appCfg | Add-Member -NotePropertyName 'ShowStartScreen' -NotePropertyValue $false -Force
+        $appCfg | Add-Member -NotePropertyName 'ShowIconPackPrompt' -NotePropertyValue $false -Force
+        $appCfg | Add-Member -NotePropertyName 'AutoCheckUpdate' -NotePropertyValue $false -Force
         $appCfg | Add-Member -NotePropertyName 'UseCustomScreenshotsPath' -NotePropertyValue $true -Force
         $appCfg | Add-Member -NotePropertyName 'CustomScreenshotsPath' -NotePropertyValue $shotsDir -Force
         if (-not $appCfg.PSObject.Properties['DefaultTaskSettings'] -or -not $appCfg.DefaultTaskSettings) {
@@ -362,7 +373,7 @@ function Test-ShareX {
         $appCfg.DefaultTaskSettings | Add-Member -NotePropertyName 'AfterCaptureJob' -NotePropertyValue 'CopyImageToClipboard, SaveImageToFile' -Force
         $appCfg.DefaultTaskSettings | Add-Member -NotePropertyName 'AfterUploadJob' -NotePropertyValue 'None' -Force
         $appCfg | ConvertTo-Json -Depth 10 | Set-Content $appCfgPath -Encoding UTF8
-        Diag "ShareX ApplicationConfig preset: AfterCaptureJob=CopyImageToClipboard,SaveImageToFile shotsDir=$shotsDir"
+        Diag "ShareX ApplicationConfig preset: ShowStartScreen=false ShowIconPackPrompt=false AutoCheckUpdate=false AfterCaptureJob=CopyImageToClipboard,SaveImageToFile shotsDir=$shotsDir"
         $searchDirs = @($shotsDir, $exeDir, (Join-Path $env:USERPROFILE 'Documents\ShareX'),
                         (Join-Path $env:USERPROFILE 'Pictures\ShareX')) | Where-Object { $_ }
         $routes = @(
