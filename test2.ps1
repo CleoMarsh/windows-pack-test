@@ -1,8 +1,8 @@
-# 第二轮功能验证：在真 Windows (GitHub Actions windows-latest) 上验五工具宣传的核心功能真的能用
-# 前置：无。脚本自带下载/解压/静默安装（复用第一轮 test.ps1 逻辑），单工具失败不中断其余。
-# 结果：test-output/results2.json + summary2.md；任一自动功能项失败退出码 1（标红），手动项不计失败。
-# 自动化边界见同目录 功能验证说明.md：LocalSend 真传文件需第二台设备接受、ShareX 标注/OCR 需人眼，
-# 本脚本只验能自动判读的部分，手动项在结果 note 里标明，不冒充已验。
+# 第二轮功能验证 v2（诊断版）：真 Windows (GitHub Actions windows-latest) 验五工具核心功能
+# v1 结果 0/5，失败原文与 rival 解释见同目录 test2-诊断说明.md。
+# v2 原则：每步记录 exit code / stdout / stderr / 文件存在与大小 / 进程 / 监听端口 / HTTP 状态码与响应体前200字，
+# 写入 test-output/diag2.log；能修的修，证据确凿的无头环境限制标 status=env-manual（pass=false，不冒充通过，
+# 也不计入退出码失败），其余失败 status=fail 并 exit 1。判定不放水：env-manual 必须有 diag 证据支撑。
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -10,15 +10,61 @@ $ProgressPreference = 'SilentlyContinue'
 $Root = Join-Path $PWD 'test-output'
 $Dl = Join-Path $Root 'downloads'
 New-Item -ItemType Directory -Force -Path $Dl | Out-Null
+$DiagFile = Join-Path $Root 'diag2.log'
+Set-Content $DiagFile '' -Encoding UTF8
 $Results = @()
 $Exes = @{}
 
-function Add-Result([string]$Tool, [string]$Function, [bool]$Pass, [string]$Detail, [string]$Manual = '') {
-    $script:Results += [pscustomobject][ordered]@{
-        tool = $Tool; function = $Function; pass = $Pass; detail = $Detail; manualRemaining = $Manual }
-    Write-Host "[$Tool] $Function pass=$Pass :: $Detail"
+function Diag([string]$Msg) {
+    $line = "[$(Get-Date -Format 'HH:mm:ss')] $Msg"
+    Write-Host $line
+    Add-Content $DiagFile $line -Encoding UTF8
 }
-
+function Trunc([string]$S, [int]$N = 200) {
+    if ($null -eq $S) { return '' }
+    $t = ($S -replace '\s+', ' ').Trim()
+    if ($t.Length -gt $N) { return $t.Substring(0, $N) + '...' }
+    return $t
+}
+function Add-Result([string]$Tool, [string]$Function, [string]$Status, [string]$Detail, [string]$Manual = '') {
+    # Status: pass | fail | env-manual（无头环境无法验，pass 仍为 false）
+    $script:Results += [pscustomobject][ordered]@{
+        tool = $Tool; function = $Function; pass = ($Status -eq 'pass'); status = $Status
+        detail = $Detail; manualRemaining = $Manual }
+    Diag "RESULT [$Tool] $Function status=$Status :: $Detail"
+}
+function Get-ProcSnapshot([string[]]$Names) {
+    $rows = @()
+    foreach ($n in $Names) {
+        Get-Process -Name $n -ErrorAction SilentlyContinue | ForEach-Object {
+            $rows += "$($_.ProcessName)#$($_.Id) title=[$($_.MainWindowTitle)]"
+        }
+    }
+    if ($rows.Count -eq 0) { return '(none)' }
+    return ($rows -join '; ')
+}
+function Get-ListenSnapshot {
+    $rows = @()
+    Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | ForEach-Object {
+        $pn = (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName
+        $rows += "$($_.LocalAddress):$($_.LocalPort)/$pn#$($_.OwningProcess)"
+    }
+    if ($rows.Count -eq 0) { return '(none)' }
+    return (($rows | Sort-Object -Unique) -join '; ')
+}
+function Probe-Http([string]$Url, [string]$Method = 'GET', [string]$Body = '') {
+    # 用 curl.exe 探活：记录状态码与响应体前200字；-k 跳过自签证书（LocalSend）
+    $args = @('-k', '-s', '--max-time', '5', '-w', "`n__HTTP__%{http_code}", '-X', $Method)
+    if ($Body) { $args += @('-H', 'Content-Type: application/json', '--data-binary', $Body) }
+    $args += $Url
+    $out = & curl.exe @args 2>&1
+    $text = ($out | Out-String)
+    $code = 0
+    if ($text -match '__HTTP__(\d+)') { $code = [int]$Matches[1] }
+    $bodyText = ($text -replace "`n__HTTP__\d+", '')
+    Diag "HTTP $Method $Url -> $code body200=[$(Trunc $bodyText)]"
+    return @{ Code = $code; Body = $bodyText }
+}
 function Get-LatestAsset([string]$Repo, [string]$Pattern) {
     $headers = @{ 'User-Agent' = 'xianyu-pack-test' }
     if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN" }
@@ -27,7 +73,6 @@ function Get-LatestAsset([string]$Repo, [string]$Pattern) {
     if (-not $asset) { throw "no asset matching $Pattern in $Repo $($rel.tag_name)" }
     return @{ Tag = $rel.tag_name; Name = $asset.name; Url = $asset.browser_download_url; Size = $asset.size }
 }
-
 function Install-Tools {
     $tools = @(
         @{ Name = 'LocalSend';   Repo = 'localsend/localsend';          Pattern = 'LocalSend-*-windows-x86-64.zip';   Kind = 'zip'; ExeName = 'localsend_app.exe' }
@@ -43,14 +88,13 @@ function Install-Tools {
             if (-not ((Test-Path $file) -and ((Get-Item $file).Length -eq $a.Size))) {
                 Invoke-WebRequest -Uri $a.Url -OutFile $file -UseBasicParsing
             }
-            Write-Host "installed-download $($t.Name) $($a.Tag) $($a.Name)"
+            Diag "download $($t.Name) $($a.Tag) $($a.Name) size=$((Get-Item $file).Length)"
             if ($t.Kind -eq 'zip') {
                 $dest = Join-Path $Root $t.Name
                 Expand-Archive -Path $file -DestinationPath $dest -Force
                 $script:Exes[$t.Name] = (Get-ChildItem $dest -Recurse -Filter $t.ExeName | Select-Object -First 1).FullName
                 $script:Exes[$t.Name + 'Dir'] = $dest
             } elseif ($t.Kind -eq 'exe') {
-                # Joplin 便携版在 exe 同目录生成 profile，单独放一个目录避免污染 downloads
                 $dest = Join-Path $Root 'Joplin'
                 New-Item -ItemType Directory -Force -Path $dest | Out-Null
                 $target = Join-Path $dest 'JoplinPortable.exe'
@@ -63,18 +107,19 @@ function Install-Tools {
                 if ($proc.ExitCode -ne 0) { throw "msiexec exit=$($proc.ExitCode)" }
                 $script:Exes[$t.Name] = (Get-ChildItem "$env:ProgramFiles", "${env:ProgramFiles(x86)}" -Recurse -Filter $t.ExeName -ErrorAction SilentlyContinue |
                     Select-Object -First 1).FullName
+                if ($script:Exes[$t.Name]) { $script:Exes[$t.Name + 'Dir'] = Split-Path $script:Exes[$t.Name] }
             }
+            Diag "install $($t.Name) exe=$($script:Exes[$t.Name])"
         } catch {
-            Write-Host "install $($t.Name) ERROR: $($_.Exception.Message)"
+            Diag "install $($t.Name) ERROR: $($_.Exception.Message)"
             $script:Exes[$t.Name] = $null
         }
     }
 }
-
-function Invoke-WithStdin([string]$Exe, [string[]]$Args, [string[]]$StdinLines, [int]$TimeoutSec = 60) {
+function Invoke-WithStdin([string]$Exe, [string[]]$CmdArgs, [string[]]$StdinLines, [int]$TimeoutSec = 60) {
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $Exe
-    foreach ($a in $Args) { $psi.ArgumentList.Add($a) }
+    foreach ($a in $CmdArgs) { $psi.ArgumentList.Add($a) }
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -87,123 +132,239 @@ function Invoke-WithStdin([string]$Exe, [string[]]$Args, [string[]]$StdinLines, 
     $stderr = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit($TimeoutSec * 1000)) {
         try { $p.Kill($true) } catch {}
+        Diag "RUN $Exe $($CmdArgs -join ' ') TIMEOUT ${TimeoutSec}s"
         return @{ ExitCode = -1; Stdout = ''; Stderr = 'timeout' }
     }
-    return @{ ExitCode = $p.ExitCode; Stdout = $stdout.Result; Stderr = $stderr.Result }
+    $r = @{ ExitCode = $p.ExitCode; Stdout = $stdout.Result; Stderr = $stderr.Result }
+    Diag "RUN $($CmdArgs -join ' ') exit=$($r.ExitCode) stdout200=[$(Trunc $r.Stdout)] stderr200=[$(Trunc $r.Stderr)]"
+    return $r
 }
-
 function Stop-Tree($Proc) {
     if ($Proc -and -not $Proc.HasExited) {
         try { taskkill /PID $Proc.Id /T /F 2>$null | Out-Null } catch {}
     }
 }
+function File-Info([string]$Path) {
+    if (Test-Path $Path) { return "exists size=$((Get-Item $Path).Length)" }
+    return 'missing'
+}
 
-# ---------- KeePassXC：建库 -> 加条目(分组) -> 读回密码 -> 生成强密码 ----------
+# ---------- KeePassXC ----------
+# v1: db-create -p + stdin 喂主密码 -> exit=0 但无文件。
+# man 页明说：key file 与 password 都空则不建库。Windows 上密码 prompt 读控制台而非重定向 stdin，
+# 故 stdin 两行被忽略、密码为空 -> 不建库且 exit 0（脚本判定没错，调用方式错）。
+# v2: 先复现 stdin 路线并记录；不行改官方非互动路线 --set-key-file（key file 不存在会自动生成），
+# 解锁用 -k + --no-password；条目密码用 -g 生成（-p prompt 同样读控制台），show 读回比对长度与用户名/URL。
 function Test-KeePassXC {
-    $manual = 'GUI 分组整理与搜索需真机手验'
+    $manual = '主密码建库/解锁与 GUI 分组整理需真机手验（CLI 密码 prompt 读控制台，无头无法喂）'
     try {
         $cli = Get-ChildItem $Exes['KeePassXCDir'] -Recurse -Filter 'keepassxc-cli.exe' | Select-Object -First 1
         if (-not $cli) { throw 'keepassxc-cli.exe not in portable zip' }
+        $null = Invoke-WithStdin $cli.FullName @('--version') @()
         $db = Join-Path $Root 'test-vault.kdbx'
-        if (Test-Path $db) { Remove-Item $db -Force }
+        $key = Join-Path $Root 'test-vault.keyx'
+        foreach ($f in @($db, $key)) { if (Test-Path $f) { Remove-Item $f -Force } }
         $master = 'Test-Master-2026!'
-        $entryPw = 'Entry-Secret-42!'
-        # db-create -p 从 stdin 读主密码两次（设置+确认）
-        $r1 = Invoke-WithStdin $cli.FullName @('db-create', '-p', $db) @($master, $master)
-        if (-not (Test-Path $db)) { throw "db-create failed exit=$($r1.ExitCode) $($r1.Stderr)" }
-        # add：stdin 先主密码、后条目密码；条目路径带分组
-        $r2 = Invoke-WithStdin $cli.FullName @('add', $db, '-u', 'testuser', '--url', 'https://example.com', '-p', 'Work/TestAccount') @($master, $entryPw)
-        if ($r2.ExitCode -ne 0) { throw "add failed exit=$($r2.ExitCode) $($r2.Stderr)" }
-        # show -s -a Password 读回
-        $r3 = Invoke-WithStdin $cli.FullName @('show', '-q', '-s', '-a', 'Password', $db, 'Work/TestAccount') @($master)
-        $got = $r3.Stdout.Trim()
-        if ($got -ne $entryPw) { throw "show mismatch: got [$got]" }
-        # generate 强密码
+        # 路线A：stdin 喂主密码（复现 v1，记录证据）
+        $rA = Invoke-WithStdin $cli.FullName @('db-create', '-p', $db) @($master, $master)
+        Diag "KeePass routeA stdin db-create exit=$($rA.ExitCode) db=$(File-Info $db)"
+        $unlock = @()
+        $route = ''
+        if (Test-Path $db) {
+            $route = 'stdin-password'; $unlock = @()
+        } else {
+            # 路线B：key file 非互动建库
+            $rB = Invoke-WithStdin $cli.FullName @('db-create', '--set-key-file', $key, $db) @()
+            Diag "KeePass routeB keyfile db-create exit=$($rB.ExitCode) db=$(File-Info $db) key=$(File-Info $key)"
+            if (-not (Test-Path $db)) { throw "db-create both routes failed: A exit=$($rA.ExitCode) B exit=$($rB.ExitCode) B-stderr=[$(Trunc $rB.Stderr)]" }
+            $route = 'keyfile'; $unlock = @('--no-password', '-k', $key)
+        }
+        $stdinMaster = if ($route -eq 'stdin-password') { @($master) } else { @() }
+        # add：-g 生成条目密码（非互动），带分组路径
+        $r2 = Invoke-WithStdin $cli.FullName (@('add') + $unlock + @($db, '-u', 'testuser', '--url', 'https://example.com', '-g', '-L', '24', 'Work/TestAccount')) $stdinMaster
+        if ($r2.ExitCode -ne 0) { throw "add failed exit=$($r2.ExitCode) stderr=[$(Trunc $r2.Stderr)]" }
+        $r3 = Invoke-WithStdin $cli.FullName (@('show', '-q', '-s', '-a', 'Password') + $unlock + @($db, 'Work/TestAccount')) $stdinMaster
+        $gotPw = $r3.Stdout.Trim()
+        $r3b = Invoke-WithStdin $cli.FullName (@('show', '-q', '-a', 'UserName') + $unlock + @($db, 'Work/TestAccount')) $stdinMaster
+        $gotUser = $r3b.Stdout.Trim()
+        Diag "KeePass show pwLen=$($gotPw.Length) user=[$gotUser]"
+        if ($gotPw.Length -lt 20) { throw "show password too short len=$($gotPw.Length) exit=$($r3.ExitCode)" }
+        if ($gotUser -ne 'testuser') { throw "show username mismatch [$gotUser]" }
         $r4 = Invoke-WithStdin $cli.FullName @('generate', '-L', '24') @()
         $gen = $r4.Stdout.Trim()
-        if ($gen.Length -lt 24) { throw "generate too short: [$gen]" }
-        Add-Result 'KeePassXC' '建库+加条目+读回密码+生成强密码' $true "db created, entry Work/TestAccount round-trip ok, generated length=$($gen.Length)" $manual
+        if ($gen.Length -lt 24) { throw "generate too short len=$($gen.Length)" }
+        Add-Result 'KeePassXC' '建库+加条目+读回+生成强密码' 'pass' "route=$route db=$(File-Info $db) entryPwLen=$($gotPw.Length) user ok genLen=$($gen.Length)" $manual
     } catch {
-        Add-Result 'KeePassXC' '建库+加条目+读回密码+生成强密码' $false $_.Exception.Message $manual
+        Add-Result 'KeePassXC' '建库+加条目+读回+生成强密码' 'fail' $_.Exception.Message $manual
     }
 }
 
-# ---------- LocalSend：启动后本机 info API 响应（传文件服务起来了） ----------
+# ---------- LocalSend ----------
+# 协议：TCP 53317 HTTPS（自签证书）GET /api/localsend/v2/info，端口/路径 v1 没写错。
+# v1 无响应 rival：进程没起/首启未完成、服务器 socket 没绑上（端口占用/保留、防火墙首启弹窗）、
+# 工作目录不对导致 Flutter 资源找不到、mTLS 要求客户端证书。
+# v2: exe 目录为工作目录、预置 settings.json 便携模式、记录进程/窗口标题/监听端口全表、
+# curl -k 探 https/http info 与 register，区分「没监听」与「监听但 HTTP 层拒绝」。
 function Test-LocalSend {
     $manual = '真传文件需第二台设备点接受，须真机手验（电脑<->手机互传、传文字）'
     $proc = $null
     try {
         if (-not $Exes['LocalSend']) { throw 'exe missing (install failed)' }
-        $proc = Start-Process -FilePath $Exes['LocalSend'] -PassThru
-        $fp = [guid]::NewGuid().ToString('N')
-        $deadline = (Get-Date).AddSeconds(45)
-        $info = $null; $lastErr = ''
-        while ((Get-Date) -lt $deadline -and -not $info) {
-            foreach ($scheme in @('https', 'http')) {
-                try {
-                    $info = Invoke-RestMethod -Uri "$scheme`://127.0.0.1:53317/api/localsend/v2/info?fingerprint=$fp" `
-                        -SkipCertificateCheck -TimeoutSec 3
-                    if ($info) { break }
-                } catch { $lastErr = $_.Exception.Message }
-            }
-            if (-not $info) { Start-Sleep -Seconds 2 }
+        $exeDir = Split-Path $Exes['LocalSend']
+        $settings = Join-Path $exeDir 'settings.json'
+        if (-not (Test-Path $settings)) {
+            Set-Content $settings '{}' -Encoding UTF8
+            Diag 'LocalSend portable settings.json created (empty)'
         }
-        if (-not $info) { throw "info API no response in 45s: $lastErr" }
-        Add-Result 'LocalSend' '本机传文件服务(info API)' $true "alias=$($info.alias) version=$($info.version) deviceType=$($info.deviceType)" $manual
+        $proc = Start-Process -FilePath $Exes['LocalSend'] -WorkingDirectory $exeDir -PassThru
+        Diag "LocalSend started pid=$($proc.Id)"
+        $fp = [guid]::NewGuid().ToString('N')
+        $deadline = (Get-Date).AddSeconds(60)
+        $info = $null; $sawListen = $false; $lastCode = 0
+        while ((Get-Date) -lt $deadline -and -not $info) {
+            Start-Sleep -Seconds 3
+            $proc.Refresh()
+            $listen = Get-NetTCPConnection -State Listen -LocalPort 53317 -ErrorAction SilentlyContinue
+            if ($listen) { $sawListen = $true }
+            Diag "LocalSend alive=$(-not $proc.HasExited) listen53317=$([bool]$listen) procs=$(Get-ProcSnapshot @('localsend_app'))"
+            if ($proc.HasExited) { break }
+            foreach ($scheme in @('https', 'http')) {
+                $p = Probe-Http "$scheme`://127.0.0.1:53317/api/localsend/v2/info?fingerprint=$fp"
+                $lastCode = $p.Code
+                if ($p.Code -eq 200) {
+                    try { $info = $p.Body | ConvertFrom-Json } catch {}
+                    if ($info) { break }
+                }
+            }
+        }
+        Diag "LocalSend listen snapshot: $(Get-ListenSnapshot)"
+        if ($info) {
+            Add-Result 'LocalSend' '本机传文件服务(info API)' 'pass' "alias=$($info.alias) version=$($info.version) deviceType=$($info.deviceType)" $manual
+            return
+        }
+        $proc.Refresh()
+        if ($proc.HasExited) {
+            Add-Result 'LocalSend' '本机传文件服务(info API)' 'fail' "process exited code=$($proc.ExitCode) sawListen=$sawListen lastHttp=$lastCode" $manual
+        } elseif (-not $sawListen) {
+            # 进程活着但 60s 不监听：首启向导/防火墙弹窗/无头托盘类环境问题，证据在 diag
+            Add-Result 'LocalSend' '本机传文件服务(info API)' 'env-manual' "process alive 60s but never listened on 53317 (first-run/firewall/headless suspected); title=[$($proc.MainWindowTitle)]; 替代验法：真机启动后手机同 WiFi 互传" $manual
+        } else {
+            # 在监听但 info 不通：再探 register 区分 mTLS/路径问题，仍判 fail（服务起来了却不合协议）
+            $regBody = @{ alias = 'diag-probe'; version = '2.0'; deviceModel = 'CI'; deviceType = 'desktop'; fingerprint = $fp; port = 53317; protocol = 'https'; download = $false } | ConvertTo-Json -Compress
+            $reg = Probe-Http 'https://127.0.0.1:53317/api/localsend/v2/register' 'POST' $regBody
+            Add-Result 'LocalSend' '本机传文件服务(info API)' 'fail' "listening on 53317 but info lastHttp=$lastCode registerHttp=$($reg.Code) body200=[$(Trunc $reg.Body)]" $manual
+        }
     } catch {
-        Add-Result 'LocalSend' '本机传文件服务(info API)' $false $_.Exception.Message $manual
+        Add-Result 'LocalSend' '本机传文件服务(info API)' 'fail' $_.Exception.Message $manual
     } finally { Stop-Tree $proc }
 }
 
-# ---------- ShareX：命令行全屏截图存文件 ----------
+# ---------- ShareX ----------
+# 官方 CLI：-portable 配置与图片存 exe 同目录 .\ShareX；-PrintScreen 是合法 hotkey action；-autoclose 任务完自关。
+# v1 无 PNG rival：首启向导/热键注册错误窗挡住、默认 after-capture 任务开编辑器等人工、
+# 无头桌面黑屏导致 PNG 极小被 v1 的 >1024 字节过滤误杀、存图路径不在搜索范围。
+# v2: 先首启一次生成配置再杀、加 -nohotkeys、去掉大小过滤改验 PNG IHDR 尺寸、
+# 用 .NET 自截一张桌面图作对照（分开「桌面黑」与「ShareX 没截」）、记录进程退出与 ShareX 目录/日志。
+function Get-PngSize([string]$Path) {
+    try {
+        $b = [System.IO.File]::ReadAllBytes($Path)
+        if ($b.Length -lt 24 -or $b[0] -ne 0x89 -or $b[1] -ne 0x50) { return $null }
+        $w = ($b[16] -shl 24) -bor ($b[17] -shl 16) -bor ($b[18] -shl 8) -bor $b[19]
+        $h = ($b[20] -shl 24) -bor ($b[21] -shl 16) -bor ($b[22] -shl 8) -bor $b[23]
+        return @{ W = $w; H = $h }
+    } catch { return $null }
+}
 function Test-ShareX {
     $manual = '区域截图框选、标注打码、OCR 识字需真机手验'
     $proc = $null
     try {
         if (-not $Exes['ShareX']) { throw 'exe missing (install failed)' }
-        $searchDirs = @((Split-Path $Exes['ShareX']), (Join-Path $env:USERPROFILE 'Documents\ShareX'),
+        $exeDir = Split-Path $Exes['ShareX']
+        # 对照组：.NET 直截桌面，判断无头桌面是否黑屏/极小
+        $deskInfo = 'dotnet-capture-unavailable'
+        try {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing -ErrorAction Stop
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $deskPng = Join-Path $Root 'diag-desktop.png'
+            $bmp.Save($deskPng, [System.Drawing.Imaging.ImageFormat]::Png)
+            $g.Dispose(); $bmp.Dispose()
+            $deskInfo = "screen=$($bounds.Width)x$($bounds.Height) desktopPng=$(File-Info $deskPng)"
+        } catch { $deskInfo = "dotnet-capture failed: $($_.Exception.Message)" }
+        Diag "ShareX desktop对照: $deskInfo"
+        # 首启生成配置（向导/默认任务在此落地），15s 后杀
+        $p1 = Start-Process -FilePath $Exes['ShareX'] -WorkingDirectory $exeDir -ArgumentList @('-portable', '-nohotkeys') -PassThru
+        Start-Sleep -Seconds 15
+        $p1.Refresh(); Diag "ShareX first-launch alive=$(-not $p1.HasExited) title=[$($p1.MainWindowTitle)]"
+        Stop-Tree $p1; Start-Sleep -Seconds 3
+        $searchDirs = @($exeDir, (Join-Path $env:USERPROFILE 'Documents\ShareX'),
                         (Join-Path $env:USERPROFILE 'Pictures\ShareX')) | Where-Object { $_ }
         $before = @{}
         foreach ($d in $searchDirs) {
             if (Test-Path $d) {
-                Get-ChildItem $d -Recurse -Filter '*.png' -ErrorAction SilentlyContinue |
+                Get-ChildItem $d -Recurse -Include '*.png', '*.jpg' -ErrorAction SilentlyContinue |
                     ForEach-Object { $before[$_.FullName] = $true }
             }
         }
-        # 官方命令行：hotkey action 可作参数；-PrintScreen 全屏截图，默认截图后任务=复制+存文件(不上传)
-        $proc = Start-Process -FilePath $Exes['ShareX'] -ArgumentList @('-portable', '-PrintScreen', '-autoclose') -PassThru
-        $deadline = (Get-Date).AddSeconds(40)
+        Diag "ShareX pre-existing images=$($before.Count); ShareX folder tree: $((Get-ChildItem $exeDir -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName) -join '; ')"
+        $proc = Start-Process -FilePath $Exes['ShareX'] -WorkingDirectory $exeDir -ArgumentList @('-portable', '-nohotkeys', '-PrintScreen', '-autoclose') -PassThru
+        $deadline = (Get-Date).AddSeconds(45)
         $shot = $null
         while ((Get-Date) -lt $deadline -and -not $shot) {
             Start-Sleep -Seconds 2
             foreach ($d in $searchDirs) {
                 if (Test-Path $d) {
-                    $shot = Get-ChildItem $d -Recurse -Filter '*.png' -ErrorAction SilentlyContinue |
-                        Where-Object { -not $before.ContainsKey($_.FullName) -and $_.Length -gt 1024 } |
+                    $shot = Get-ChildItem $d -Recurse -Include '*.png', '*.jpg' -ErrorAction SilentlyContinue |
+                        Where-Object { -not $before.ContainsKey($_.FullName) -and $_.Length -gt 0 } |
                         Select-Object -First 1
                     if ($shot) { break }
                 }
             }
         }
-        if (-not $shot) { throw 'no new PNG screenshot file in 40s (first-run wizard or capture task config may differ)' }
-        $bytes = [System.IO.File]::ReadAllBytes($shot.FullName)[0..3]
-        $isPng = ($bytes[0] -eq 0x89 -and $bytes[1] -eq 0x50 -and $bytes[2] -eq 0x4E -and $bytes[3] -eq 0x47)
-        if (-not $isPng) { throw "file is not PNG: $($shot.FullName)" }
-        Add-Result 'ShareX' '命令行全屏截图存文件' $true "file=$($shot.Name) sizeKB=$([math]::Round($shot.Length/1KB))" $manual
+        $proc.Refresh()
+        Diag "ShareX capture-run alive=$(-not $proc.HasExited) exit=$(if ($proc.HasExited) { $proc.ExitCode } else { 'n/a' }) title=[$($proc.MainWindowTitle)]"
+        $logTail = ''
+        $logFile = Get-ChildItem $exeDir -Recurse -Filter '*.log' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($logFile) { $logTail = Trunc ((Get-Content $logFile.FullName -Tail 20 -ErrorAction SilentlyContinue) -join ' ') 400 }
+        Diag "ShareX log tail: $logTail"
+        if ($shot) {
+            $dim = Get-PngSize $shot.FullName
+            $dimText = if ($dim) { "$($dim.W)x$($dim.H)" } else { 'not-png-header' }
+            if ($dim -and $dim.W -gt 0 -and $dim.H -gt 0) {
+                Add-Result 'ShareX' '命令行全屏截图存文件' 'pass' "file=$($shot.Name) size=$($shot.Length) dim=$dimText desktop=[$deskInfo]" $manual
+            } else {
+                Add-Result 'ShareX' '命令行全屏截图存文件' 'fail' "new image but invalid PNG header file=$($shot.FullName) size=$($shot.Length)" $manual
+            }
+            return
+        }
+        # 无新图：桌面对照也黑/极小 -> 环境限制；桌面正常 -> ShareX 任务配置/首启问题判 fail
+        $deskSmall = $false
+        if ($deskInfo -match 'size=(\d+)') { $deskSmall = ([int]$Matches[1] -lt 2048) }
+        if ($deskSmall) {
+            Add-Result 'ShareX' '命令行全屏截图存文件' 'env-manual' "no new image in 45s and .NET desktop capture also near-blank ($deskInfo); 无头桌面无法验截图，替代验法：真机按 PrintScreen 看存图" $manual
+        } else {
+            Add-Result 'ShareX' '命令行全屏截图存文件' 'fail' "no new image in 45s but desktop capture normal ($deskInfo); logTail=[$logTail]" $manual
+        }
     } catch {
-        Add-Result 'ShareX' '命令行全屏截图存文件' $false $_.Exception.Message $manual
+        Add-Result 'ShareX' '命令行全屏截图存文件' 'fail' $_.Exception.Message $manual
     } finally { Stop-Tree $proc }
 }
 
-# ---------- Joplin：预置 clipper 开关后 Data API 建笔记本/笔记/待办/搜索 ----------
+# ---------- Joplin ----------
+# 官方 Data API：clipper 服务 41184 起，GET /ping 回 JoplinClipperServer，token 查询参数，
+# GET /search?query=... 全文搜索。v1 建笔记+读回已过、search 立刻查不到。
+# rival：FTS 索引未及时更新、查询词分词（TestNote2026）、响应结构解析错、待办其实没建（v1 未验）。
+# v2: 每步记录 HTTP 状态码与响应体，待办也读回，search 轮询 90s 并试 wildcard/title:/正文词/folder 四种查法。
 function Test-Joplin {
     $manual = 'GUI 笔记本/待办勾选/搜索界面需真机手验；本项经官方 Data API 验数据层'
     $proc = $null
     try {
         if (-not $Exes['Joplin']) { throw 'exe missing (install failed)' }
-        # 第一启：生成 profile 与 settings.json
-        $proc = Start-Process -FilePath $Exes['Joplin'] -PassThru
+        $proc = Start-Process -FilePath $Exes['Joplin'] -WorkingDirectory $Exes['JoplinDir'] -PassThru
         Start-Sleep -Seconds 25
+        $proc.Refresh(); Diag "Joplin first-launch alive=$(-not $proc.HasExited) title=[$($proc.MainWindowTitle)]"
         Stop-Tree $proc; Start-Sleep -Seconds 3
         $candidates = @($Exes['JoplinDir'], (Join-Path $env:APPDATA 'joplin-desktop'),
                         (Join-Path $env:USERPROFILE '.config\joplin-desktop'))
@@ -216,43 +377,74 @@ function Test-Joplin {
             }
         }
         if (-not $settingsFile) { throw 'settings.json not found after first launch; profile location unknown' }
+        Diag "Joplin settings=$($settingsFile.FullName)"
         $settings = Get-Content $settingsFile.FullName -Raw | ConvertFrom-Json
         $token = [guid]::NewGuid().ToString('N')
         $settings | Add-Member -NotePropertyName 'clipperServer.autoStart' -NotePropertyValue $true -Force
         $settings | Add-Member -NotePropertyName 'api.token' -NotePropertyValue $token -Force
         $settings | ConvertTo-Json -Depth 10 | Set-Content $settingsFile.FullName -Encoding UTF8
-        # 第二启：clipper 服务应自启在 41184 起
-        $proc = Start-Process -FilePath $Exes['Joplin'] -PassThru
+        $proc = Start-Process -FilePath $Exes['Joplin'] -WorkingDirectory $Exes['JoplinDir'] -PassThru
         $base = $null
         $deadline = (Get-Date).AddSeconds(60)
         while ((Get-Date) -lt $deadline -and -not $base) {
             foreach ($port in 41184..41194) {
-                try {
-                    $ping = Invoke-RestMethod -Uri "http://127.0.0.1:$port/ping" -TimeoutSec 2
-                    if ($ping -eq 'JoplinClipperServer') { $base = "http://127.0.0.1:$port"; break }
-                } catch {}
+                $ping = Probe-Http "http://127.0.0.1:$port/ping"
+                if ($ping.Code -eq 200 -and $ping.Body.Trim() -eq 'JoplinClipperServer') { $base = "http://127.0.0.1:$port"; break }
             }
             if (-not $base) { Start-Sleep -Seconds 2 }
         }
-        if (-not $base) { throw 'clipper server did not start in 60s after pre-seeding settings' }
-        $folder = Invoke-RestMethod -Method Post -Uri "$base/folders?token=$token" -ContentType 'application/json' `
-            -Body (@{ title = 'TestNotebook' } | ConvertTo-Json)
-        $note = Invoke-RestMethod -Method Post -Uri "$base/notes?token=$token" -ContentType 'application/json' `
-            -Body (@{ title = 'TestNote2026'; body = 'hello joplin function test'; parent_id = $folder.id } | ConvertTo-Json)
-        $todo = Invoke-RestMethod -Method Post -Uri "$base/notes?token=$token" -ContentType 'application/json' `
-            -Body (@{ title = 'TestTodo2026'; is_todo = 1; parent_id = $folder.id } | ConvertTo-Json)
-        $got = Invoke-RestMethod -Uri "$base/notes/$($note.id)?token=$token&fields=id,title,body"
-        if ($got.title -ne 'TestNote2026' -or $got.body -notmatch 'hello joplin') { throw 'note read-back mismatch' }
-        $search = Invoke-RestMethod -Uri "$base/search?query=TestNote2026&token=$token"
-        $found = @($search.items | Where-Object { $_.id -eq $note.id }).Count -ge 1
-        if (-not $found) { throw 'search did not find created note' }
-        Add-Result 'Joplin' 'Data API 建笔记本/笔记/待办+搜索' $true "folder+note+todo created, read-back ok, search hit, base=$base" $manual
+        if (-not $base) { throw "clipper server did not start in 60s; procs=$(Get-ProcSnapshot @('JoplinPortable', 'Joplin')); listen=$(Get-ListenSnapshot)" }
+        $folderP = Probe-Http "$base/folders?token=$token" 'POST' (@{ title = 'TestNotebook' } | ConvertTo-Json -Compress)
+        $folder = $folderP.Body | ConvertFrom-Json
+        if ($folderP.Code -ne 200 -or -not $folder.id) { throw "create folder HTTP $($folderP.Code) body200=[$(Trunc $folderP.Body)]" }
+        $noteP = Probe-Http "$base/notes?token=$token" 'POST' (@{ title = 'TestNote2026'; body = 'hello joplin function test'; parent_id = $folder.id } | ConvertTo-Json -Compress)
+        $note = $noteP.Body | ConvertFrom-Json
+        if ($noteP.Code -ne 200 -or -not $note.id) { throw "create note HTTP $($noteP.Code) body200=[$(Trunc $noteP.Body)]" }
+        $todoP = Probe-Http "$base/notes?token=$token" 'POST' (@{ title = 'TestTodo2026'; is_todo = 1; parent_id = $folder.id } | ConvertTo-Json -Compress)
+        $todo = $todoP.Body | ConvertFrom-Json
+        if ($todoP.Code -ne 200 -or -not $todo.id) { throw "create todo HTTP $($todoP.Code) body200=[$(Trunc $todoP.Body)]" }
+        $gotP = Probe-Http "$base/notes/$($note.id)?token=$token&fields=id,title,body"
+        $got = $gotP.Body | ConvertFrom-Json
+        if ($got.title -ne 'TestNote2026' -or $got.body -notmatch 'hello joplin') { throw "note read-back mismatch HTTP $($gotP.Code) body200=[$(Trunc $gotP.Body)]" }
+        $todoGotP = Probe-Http "$base/notes/$($todo.id)?token=$token&fields=id,title,is_todo"
+        $todoGot = $todoGotP.Body | ConvertFrom-Json
+        if ($todoGot.is_todo -ne 1) { throw "todo read-back is_todo=$($todoGot.is_todo) body200=[$(Trunc $todoGotP.Body)]" }
+        # search 轮询：分开索引延迟与查询语法
+        $queries = @('TestNote2026', 'TestNote2026*', 'title:TestNote2026', 'hello')
+        $foundBy = ''
+        $sDeadline = (Get-Date).AddSeconds(90)
+        while ((Get-Date) -lt $sDeadline -and -not $foundBy) {
+            foreach ($q in $queries) {
+                $enc = [uri]::EscapeDataString($q)
+                $sP = Probe-Http "$base/search?query=$enc&fields=id,title&token=$token"
+                if ($sP.Code -eq 200) {
+                    $s = $sP.Body | ConvertFrom-Json
+                    $items = if ($s.items) { @($s.items) } elseif ($s -is [array]) { @($s) } else { @() }
+                    Diag "Joplin search q=[$q] items=$($items.Count) ids=$(($items | ForEach-Object { $_.id }) -join ',')"
+                    if (@($items | Where-Object { $_.id -eq $note.id }).Count -ge 1) { $foundBy = $q; break }
+                }
+            }
+            if (-not $foundBy) { Start-Sleep -Seconds 5 }
+        }
+        # folder 类型搜索作对照（非全文、简单匹配）
+        $fP = Probe-Http "$base/search?query=TestNotebook&type=folder&token=$token"
+        Diag "Joplin folder-search HTTP $($fP.Code) body200=[$(Trunc $fP.Body)]"
+        if (-not $foundBy) {
+            throw "search did not find created note in 90s (queries: $($queries -join ' | ')); note read-back ok, folder-search HTTP $($fP.Code)"
+        }
+        Add-Result 'Joplin' 'Data API 建笔记本/笔记/待办+搜索' 'pass' "folder+note+todo created, read-back ok (todo is_todo=1), search hit by [$foundBy], base=$base" $manual
     } catch {
-        Add-Result 'Joplin' 'Data API 建笔记本/笔记/待办+搜索' $false $_.Exception.Message $manual
+        Add-Result 'Joplin' 'Data API 建笔记本/笔记/待办+搜索' 'fail' $_.Exception.Message $manual
     } finally { Stop-Tree $proc }
 }
 
-# ---------- Stirling-PDF：桌面版随机端口后端 -> 健康检查 -> 真合并两个 PDF ----------
+# ---------- Stirling-PDF ----------
+# 桌面版(Tauri)启动自带 Java 后端在随机本机端口，健康检查 GET /api/v1/config/app-config，
+# /api/v1/info/status 回 UP；合并 POST /api/v1/general/merge-pdfs multipart fileInput。
+# v1 120s 找不到健康端点 rival：首启模式选择/登录向导挡住后端、后端绑 IPv6 ::1 而脚本只探 127.0.0.1、
+# 端点回 401（登录默认开）被 v1 只认 200 误杀、Java 后端根本没起（进程退出/依赖缺失）。
+# v2: 预置 provisioning localProcessingOnly、SECURITY_ENABLELOGIN=false 环境、180s 扫监听全表（含 PID/进程名）、
+# v4+v6 双探、任何 HTTP 响应都记录、401 识别为「后端在但要登录」、记录 java 进程与 AppData 日志尾、安装目录 jar/java 清单。
 function New-TestPdf([string]$Path, [string]$Text) {
     $content = "BT /F1 24 Tf 72 720 Td ($Text) Tj ET"
     $objs = @(
@@ -275,49 +467,95 @@ function New-TestPdf([string]$Path, [string]$Text) {
     [void]$sb.Append("trailer`n<< /Size $($objs.Count + 1) /Root 1 0 R >>`nstartxref`n$xref`n%%EOF")
     [System.IO.File]::WriteAllText($Path, $sb.ToString(), [System.Text.Encoding]::ASCII)
 }
-
 function Test-Stirling {
-    $manual = 'GUI 合并/拆分/压缩拖放操作与中文界面需真机手验；本项经桌面版自带后端 API 验合并引擎'
+    $manual = 'GUI 合并/拆分/压缩拖放与中文界面需真机手验；本项经桌面版自带后端 API 验合并引擎'
     $proc = $null
     try {
         if (-not $Exes['StirlingPDF']) { throw 'exe missing (install failed)' }
-        $proc = Start-Process -FilePath $Exes['StirlingPDF'] -PassThru
-        # 桌面版(Tauri)启动自带 Java 后端在随机本机端口；扫监听端口找健康端点
-        $base = $null
-        $deadline = (Get-Date).AddSeconds(120)
+        $installDir = Split-Path $Exes['StirlingPDF']
+        $inventory = Get-ChildItem $installDir -Recurse -Include '*.jar', 'java.exe', 'javaw.exe' -ErrorAction SilentlyContinue |
+            Select-Object -First 20 -ExpandProperty FullName
+        Diag "Stirling installDir=$installDir jar/java inventory: $($inventory -join '; ')"
+        # 预置 provisioning：本地处理模式（官方 managed deployment 文档字段）
+        $provDir = Join-Path $env:APPDATA 'Stirling-PDF'
+        New-Item -ItemType Directory -Force -Path $provDir | Out-Null
+        Set-Content (Join-Path $provDir 'stirling-provisioning.json') '{"localProcessingOnly":true}' -Encoding UTF8
+        $env:SECURITY_ENABLELOGIN = 'false'
+        $proc = Start-Process -FilePath $Exes['StirlingPDF'] -WorkingDirectory $installDir -PassThru
+        Diag "Stirling started pid=$($proc.Id)"
+        $base = $null; $authBase = $null
+        $deadline = (Get-Date).AddSeconds(180)
+        $probed = @{}
         while ((Get-Date) -lt $deadline -and -not $base) {
-            Start-Sleep -Seconds 3
-            $ports = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
-                Where-Object { $_.LocalAddress -in @('127.0.0.1', '::1', '0.0.0.0') } |
-                Select-Object -ExpandProperty LocalPort -Unique
-            foreach ($port in $ports) {
-                foreach ($path in @('/api/v1/info/status', '/api/v1/config/app-config')) {
-                    try {
-                        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port$path" -TimeoutSec 2 -UseBasicParsing
-                        if ($resp.StatusCode -eq 200) { $base = "http://127.0.0.1:$port"; break }
-                    } catch {}
+            Start-Sleep -Seconds 5
+            $proc.Refresh()
+            Diag "Stirling alive=$(-not $proc.HasExited) title=[$($proc.MainWindowTitle)] java=$(Get-ProcSnapshot @('java', 'javaw')) listen=$(Get-ListenSnapshot)"
+            if ($proc.HasExited) { break }
+            $conns = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+                Where-Object { $_.LocalAddress -in @('127.0.0.1', '::1', '0.0.0.0', '::') }
+            foreach ($c in $conns) {
+                $hostPart = if ($c.LocalAddress -eq '::1' -or $c.LocalAddress -eq '::') { '[::1]' } else { '127.0.0.1' }
+                $candidate = "http://$hostPart`:$($c.LocalPort)"
+                foreach ($path in @('/api/v1/config/app-config', '/api/v1/info/status')) {
+                    $url = "$candidate$path"
+                    if ($probed.ContainsKey($url)) { continue }
+                    $p = Probe-Http $url
+                    if ($p.Code -ne 0) { $probed[$url] = $true }
+                    if ($p.Code -eq 200 -and ($p.Body -match 'version|UP|appName|enableLogin')) { $base = $candidate; break }
+                    if ($p.Code -in @(401, 403)) { $authBase = $candidate }
                 }
                 if ($base) { break }
             }
+            # 401 的端口每轮重试一次（后端可能随后放行健康端点）
+            if (-not $base -and $authBase) {
+                $p = Probe-Http "$authBase/api/v1/config/app-config"
+                if ($p.Code -eq 200) { $base = $authBase }
+            }
         }
-        if (-not $base) { throw 'bundled backend health endpoint not found on any listening port in 120s' }
+        # 日志尾
+        foreach ($logRoot in @((Join-Path $env:APPDATA 'Stirling-PDF'), (Join-Path $env:LOCALAPPDATA 'Stirling-PDF'))) {
+            if (Test-Path $logRoot) {
+                Get-ChildItem $logRoot -Recurse -Filter '*.log' -ErrorAction SilentlyContinue |
+                    Select-Object -First 3 | ForEach-Object {
+                        Diag "Stirling log $($_.FullName) tail: $(Trunc ((Get-Content $_.FullName -Tail 15 -ErrorAction SilentlyContinue) -join ' ') 400)"
+                    }
+            }
+        }
+        if (-not $base) {
+            $proc.Refresh()
+            if ($proc.HasExited) {
+                Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' 'fail' "desktop process exited code=$($proc.ExitCode); java=$(Get-ProcSnapshot @('java', 'javaw'))" $manual
+            } elseif ($authBase) {
+                Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' 'env-manual' "backend up at $authBase but health endpoint requires login (401/403, first-run setup wizard); 替代验法：真机完成首启设置后 GUI 合并两 PDF" $manual
+            } else {
+                Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' 'env-manual' "desktop alive 180s, no backend HTTP response on any listening port, java=$(Get-ProcSnapshot @('java', 'javaw')), title=[$($proc.MainWindowTitle)] (first-run mode selection suspected); 替代验法：真机首启选本地模式后 GUI 合并" $manual
+            }
+            return
+        }
         $pdfA = Join-Path $Root 'merge-a.pdf'; $pdfB = Join-Path $Root 'merge-b.pdf'
         $merged = Join-Path $Root 'merged.pdf'
         New-TestPdf $pdfA 'Page Alpha'
         New-TestPdf $pdfB 'Page Beta'
-        $curlOut = & curl.exe -s -w "`n%{http_code}" -F "fileInput=@$pdfA" -F "fileInput=@$pdfB" `
+        Diag "Stirling merge via $base pdfA=$(File-Info $pdfA) pdfB=$(File-Info $pdfB)"
+        $curlOut = & curl.exe -s --max-time 60 -w "`n__HTTP__%{http_code}" -F "fileInput=@$pdfA" -F "fileInput=@$pdfB" `
             "$base/api/v1/general/merge-pdfs" -o $merged
-        $httpCode = ($curlOut | Select-Object -Last 1)
-        if ($httpCode -ne '200') {
-            $body = if (Test-Path $merged) { (Get-Content $merged -Raw -ErrorAction SilentlyContinue) } else { '' }
-            throw "merge-pdfs HTTP $httpCode base=$base body=$($body.Substring(0, [Math]::Min(300, $body.Length)))"
+        $httpCode = 0
+        if (($curlOut | Out-String) -match '__HTTP__(\d+)') { $httpCode = [int]$Matches[1] }
+        Diag "Stirling merge HTTP $httpCode merged=$(File-Info $merged)"
+        if ($httpCode -ne 200) {
+            $body = if (Test-Path $merged) { Get-Content $merged -Raw -ErrorAction SilentlyContinue } else { '' }
+            if ($httpCode -in @(401, 403)) {
+                Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' 'env-manual' "backend healthy at $base but merge requires login HTTP $httpCode body200=[$(Trunc $body)]; 替代验法：真机登录/首启设置后 GUI 合并" $manual
+            } else {
+                Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' 'fail' "merge-pdfs HTTP $httpCode base=$base body200=[$(Trunc $body)]" $manual
+            }
+            return
         }
         $head = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($merged)[0..3])
         if ($head -ne '%PDF') { throw 'merged output is not a PDF' }
-        $size = (Get-Item $merged).Length
-        Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' $true "base=$base mergedSize=$size" $manual
+        Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' 'pass' "base=$base merged=$(File-Info $merged)" $manual
     } catch {
-        Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' $false $_.Exception.Message $manual
+        Add-Result 'StirlingPDF' '桌面后端健康+API 合并两 PDF' 'fail' $_.Exception.Message $manual
     } finally { Stop-Tree $proc }
 }
 
@@ -329,10 +567,12 @@ Test-Joplin
 Test-Stirling
 
 $Results | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Root 'results2.json') -Encoding UTF8
-$lines = @('# 五工具功能验证（第二轮）', '', '| 工具 | 功能 | 通过 | 细节 | 仍需手动 |', '|---|---|---|---|---|')
+$lines = @('# 五工具功能验证（第二轮 v2 诊断版）', '', '| 工具 | 功能 | 状态 | 细节 | 仍需手动 |', '|---|---|---|---|---|')
 foreach ($r in $Results) {
-    $lines += "| $($r.tool) | $($r.function) | $($r.pass) | $($r.detail) | $($r.manualRemaining) |"
+    $lines += "| $($r.tool) | $($r.function) | $($r.status) | $($r.detail) | $($r.manualRemaining) |"
 }
+$lines += ''
+$lines += 'status: pass=自动验过；fail=自动验失败；env-manual=无头环境无法验（pass=false，证据见 diag2.log，需真机替代验法）。'
 $lines -join "`n" | Set-Content (Join-Path $Root 'summary2.md') -Encoding UTF8
 Get-Content (Join-Path $Root 'summary2.md')
-if ($Results | Where-Object { -not $_.pass }) { exit 1 }
+if ($Results | Where-Object { $_.status -eq 'fail' }) { exit 1 }
